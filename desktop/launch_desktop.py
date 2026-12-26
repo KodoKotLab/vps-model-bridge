@@ -127,14 +127,34 @@ def start_meter(pid, child_env, base):
         print("Claude quota meter could not start.", file=sys.stderr)
 
 
+def can_prompt():
+    """Only ask for a secret on an interactive input stream."""
+    try:
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        if sys.platform != "win32":
+            return True
+        # NUL also passes isatty() on Windows. Check for a console input buffer.
+        # getpass falls back to echoed input if sys.stdin was replaced.
+        if sys.stdin is not sys.__stdin__:
+            return False
+        import ctypes
+        import msvcrt
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        count = ctypes.c_ulong()
+        return bool(ctypes.windll.kernel32.GetNumberOfConsoleInputEvents(handle, ctypes.byref(count)))
+    except (OSError, ValueError):
+        return False
+
+
 def start():
     base = endpoint(os.environ.get(URL_VAR))
-    alias = app_alias()
     print("Claude gateway:", base)
     key = os.environ.pop(KEY_VAR, "")
-    if not key and sys.stdin.isatty():
+    if not key and can_prompt():
         key = getpass.getpass("Gateway key: ")
     key = validate_key(key)
+    alias = app_alias()
     env = environment(STATE, base, key)
     child = subprocess.Popen([str(alias), "--user-data-dir=" + str(STATE / "user-data")],
                              cwd=STATE / "work", env=env, stdin=subprocess.DEVNULL,

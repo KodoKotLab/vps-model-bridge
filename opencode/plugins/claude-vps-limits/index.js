@@ -1,4 +1,4 @@
-// Claude VPS usage. The window receives normalized numbers only.
+// Claude VPS usage. The window receives only a status and normalized numbers.
 import { execFile } from "node:child_process";
 import { win32 } from "node:path";
 
@@ -15,7 +15,7 @@ const methods = {
     output: {
       type: "object", required: ["state"], additionalProperties: false,
       properties: {
-        state: { type: "string", enum: ["ok", "missing", "auth", "offline", "invalid"] },
+        state: { type: "string", enum: ["ok", "missing", "invalid_key", "auth", "offline", "invalid"] },
         startedAtMs: milliseconds, cacheUntilMs: milliseconds,
         updated: timestamp, five: percent, week: percent,
         fiveReset: timestamp, weekReset: timestamp,
@@ -33,7 +33,7 @@ function registryKey(output) {
 }
 
 function credential() {
-  const key = process.env.CLAUDE_VPS_API_KEY?.trim();
+  const key = process.env.CLAUDE_VPS_API_KEY;
   if (key) return key;
   // A Windows updater can start the service without the user environment.
   const root = process.env.SystemRoot || process.env.SYSTEMROOT;
@@ -106,6 +106,7 @@ async function download() {
     if (new URL(endpoint).hostname.endsWith(".invalid")) return { state: "invalid" };
     const key = await credential();
     if (!key) return { state: "missing" };
+    if (key.length < 32 || /[^!-~]/.test(key)) return { state: "invalid_key" };
     const res = await fetch(endpoint, {
       method: "GET", redirect: "error", cache: "no-store",
       headers: { Accept: "application/json", Authorization: "Bearer " + key },

@@ -1,4 +1,4 @@
-// Window code never receives the VPS credential. The server RPC returns numbers only.
+// Window code only receives a status and numbers, never the VPS credential.
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 
@@ -61,6 +61,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (result && result.output) result = result.output;
       status = result && result.state ? result.state : "service";
       if (status === "ok") snapshot = result;
+      if (status === "invalid_key") snapshot = {};
     } catch (e) {
       status = "service";
     } finally {
@@ -91,6 +92,8 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function timing(now) {
+    if (status === "invalid_key")
+      return { stale: true, note: "Для ключа Claude VPS нужны минимум 32 печатных символа ASCII без пробелов." };
     const age = snapshot.updated ? now - snapshot.updated : -1000;
     const stale = status !== "ok" || age < -60 || age > 900;
     const messages = {
@@ -136,8 +139,11 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.button({ key: "reload", size: "small", text: busy ? "Загрузка…" : "Обновить",
               variant: "outline", disabled: busy, onPress: view.Handler(() => task.spawn(refresh)) }),
           ]),
-          block("5 часов", "five"), block("7 дней", "week"),
+          status === "invalid_key" ? null : block("5 часов", "five"),
+          status === "invalid_key" ? null : block("7 дней", "week"),
           ui.text(info.note, { color: info.stale ? "status-warning" : "text-weak", size: 12, wrap: true }),
+          status === "invalid_key" ? ui.text("Исправьте ключ в переменных Windows и перезапустите OpenCode вместе с локальной службой.",
+            { color: "text-weak", size: 12, wrap: true }) : null,
         ]);
       });
     },
@@ -162,10 +168,14 @@ module.exports = plugin.defineWindow((ctx) => {
         return ui.row({
           key: "claude-limits", h: 24, px: compact ? 3 : 7, gap: compact ? 5 : 8,
           align: "center", radius: 7, hover: "surface-hover", press: "surface-press",
-          label: "Остаток Claude VPS за 5 часов " + percent(short) + ", за неделю " + percent(week) + ". " + info.note,
-          role: "button", help: "Лимиты Claude VPS и время сброса", helpSide: "top", focusable: true, cursor: "pointer",
+          label: status === "invalid_key" ? info.note :
+            "Остаток Claude VPS за 5 часов " + percent(short) + ", за неделю " + percent(week) + ". " + info.note,
+          role: "button", help: status === "invalid_key" ? info.note : "Лимиты Claude VPS и время сброса",
+          helpSide: "top", focusable: true, cursor: "pointer",
           onPress: view.Handler(show),
-        }, [
+        }, status === "invalid_key" ? [
+          ui.text("Проверьте ключ", { color: "status-warning", size: 12, noWrap: true }),
+        ] : [
           display(compact ? "5ч" : "5 ч", short),
           ui.text("·", { color: "text-weaker", size: 12 }),
           display(compact ? "7д" : "7 д", week),

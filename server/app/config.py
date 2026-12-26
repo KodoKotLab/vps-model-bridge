@@ -39,7 +39,7 @@ class Settings:
         token = self.api_key
         if (not isinstance(token, str) or len(token) < MIN_KEY_LENGTH
                 or not token.isascii() or not token.isprintable() or " " in token):
-            raise ValueError(f"Use a random gateway key of at least {MIN_KEY_LENGTH} printable ASCII "
+            raise ValueError(f"Set CCI_API_KEY to a random gateway key of at least {MIN_KEY_LENGTH} printable ASCII "
                              "characters without spaces.")
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.workdir.is_symlink():

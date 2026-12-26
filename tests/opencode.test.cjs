@@ -72,6 +72,7 @@ async function usage(options) {
   await plugin.setup({ rpc: { register: async (def, handlers) => {
     assert.equal(def.id, "claude-vps-limits");
     assert.equal(def.methods.usage.input.additionalProperties, false);
+    assert.ok(def.methods.usage.output.properties.state.enum.includes("invalid_key"));
     fn = handlers.usage;
   } } });
   return fn;
@@ -103,6 +104,91 @@ test("both registry fallbacks accept literal strings without expanding variable 
     assert.equal((await readUsage()).state, valid ? "ok" : "missing");
     assert.equal(calls, valid ? 1 : 0);
   }
+});
+
+test("registry keys below the gateway minimum never become an authorization header", async () => {
+  for (const type of ["REG_SZ", "REG_EXPAND_SZ"]) {
+    for (const length of [1, 31, 32, 36]) {
+      const key = fixture.slice(0, length);
+      const valid = length >= 32;
+      let hook, calls = 0;
+      const options = {
+        execFile(file, args, opts, done) {
+          done(null, "    CLAUDE_VPS_API_KEY    " + type + "    " + key + "\r\n");
+        },
+        async fetch(url, opts) {
+          calls++;
+          assert.equal(opts.headers.Authorization, "Bearer " + key);
+          return Response.json({ five_hour: { used_percentage: 0 } });
+        },
+      };
+      const auth = await load("claude-vps-windows.js", options);
+      await auth.setup({ session: { hook: async (_, fn) => { hook = fn; } } });
+      const request = { url: base + "/chat/completions", method: "POST", headers: new Headers() };
+      await hook({ model: { providerID: "claude-vps" }, request });
+      assert.equal(request.headers.get("authorization"), valid ? "Bearer " + key : null);
+      const readUsage = await usage(options);
+      const result = await readUsage();
+      assert.equal(result.state, valid ? "ok" : "invalid_key");
+      assert.equal(calls, valid ? 1 : 0);
+      if (!valid) assert.deepEqual(Object.keys(result).sort(), ["cacheUntilMs", "startedAtMs", "state"]);
+    }
+  }
+});
+
+test("invalid environment keys stay local and the indicator explains the minimum", async () => {
+  for (const key of [fixture.slice(0, 31), fixture + " ", " " + fixture, fixture + "\n", "é".repeat(32)]) {
+    let calls = 0;
+    const readUsage = await usage({
+      key,
+      execFile(file, args, opts, done) { calls++; done(null, ""); },
+      fetch() { calls++; return Response.json({}); },
+    });
+    const w = mountWindow(null, readUsage);
+    await w.done();
+    assert.equal(calls, 0);
+    assert.deepEqual({ ...await readUsage() }, {
+      state: "invalid_key", startedAtMs: now * 1000, cacheUntilMs: now * 1000 + 5000,
+    });
+    const details = JSON.stringify(w.popup.render(w.view));
+    assert.match(JSON.stringify(w.render()), /Проверьте ключ/);
+    assert.match(w.render().props.label, /32/);
+    assert.match(w.render().props.help, /32/);
+    assert.match(details, /32.*ASCII.*пробел/);
+    assert.match(details, /перезапустите OpenCode/);
+    assert.doesNotMatch(details, /Ожидаем данные/);
+    assert.ok(!details.includes(key) && !JSON.stringify(w.render()).includes(key));
+    w.cleanup();
+  }
+});
+
+test("the indicator recovers after a registry key is corrected", async () => {
+  let time = now, length = 32, calls = 0;
+  const readUsage = await usage({
+    clock: () => time * 1000,
+    execFile(file, args, opts, done) {
+      done(null, "    CLAUDE_VPS_API_KEY    REG_SZ    " + fixture.slice(0, length) + "\r\n");
+    },
+    async fetch() {
+      calls++;
+      return Response.json({ updated_at: time, five_hour: { used_percentage: 10 * calls } });
+    },
+  });
+  const w = mountWindow(null, readUsage, time);
+  await w.done();
+  assert.match(w.render().props.label, /90%/);
+  for (const size of [31, 32]) {
+    length = size;
+    time += 61;
+    w.state.time = time;
+    w.tick();
+    await w.done();
+    const label = w.render().props.label;
+    assert.doesNotMatch(label, /90%/);
+    assert.match(label, size === 31 ? /32/ : /80%/);
+  }
+  assert.equal(calls, 2);
+  w.cleanup();
 });
 
 test("unconfigured templates do not access a key or the network", async () => {

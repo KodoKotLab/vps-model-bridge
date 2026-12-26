@@ -8,7 +8,7 @@ const endpoint = "https://gateway.example.invalid/api/v1/chat/completions";
 
 function registryKey(output) {
   const match = /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+(REG_SZ|REG_EXPAND_SZ)[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output);
-  if (!match) return;
+  if (!match || match[2].length < 32) return;
   // Only literal keys. Never resolve references to other environment variables.
   if (match[1].toUpperCase() === "REG_EXPAND_SZ" && /%[^%]+%/.test(match[2])) return;
   return match[2];

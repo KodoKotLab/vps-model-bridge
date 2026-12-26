@@ -89,6 +89,33 @@ def test_launcher_rejects_short_key_without_echoing_it(monkeypatch, capsys):
     assert "CCI_API_KEY" not in os.environ
 
 
+@pytest.mark.parametrize("stream", ["null", "closed", "absent"])
+def test_missing_key_with_no_console_does_not_prompt(monkeypatch, stream):
+    monkeypatch.delenv("CCI_API_KEY", raising=False)
+    with open(os.devnull, encoding="utf-8") as null, patch("uvicorn.run") as run, \
+            patch("getpass.getpass", return_value="") as prompt:
+        if stream == "closed":
+            null.close()
+        stdin = None if stream == "absent" else null
+        monkeypatch.setattr(sys, "stdin", stdin)
+        monkeypatch.setattr(sys, "__stdin__", stdin)
+        with pytest.raises(SystemExit, match="CCI_API_KEY"):
+            runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"), run_name="__main__")
+        prompt.assert_not_called()
+        run.assert_not_called()
+
+
+def test_interactive_launcher_still_prompts(monkeypatch, settings):
+    import run as launcher
+    monkeypatch.delenv("CCI_API_KEY", raising=False)
+    monkeypatch.setattr(Settings, "verify", lambda cfg: None)
+    with patch.object(launcher, "can_prompt", return_value=True), \
+            patch("getpass.getpass", return_value=settings.api_key) as prompt, patch("uvicorn.run") as run:
+        launcher.main()
+    prompt.assert_called_once()
+    assert run.call_args.args[0].state.settings.api_key == settings.api_key
+
+
 def test_independent_catalogs(settings):
     settings.chat_models = ("sonnet", "custom")
     settings.codex_opus_efforts = "high"

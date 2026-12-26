@@ -45,6 +45,33 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn(key[:31], str(error.exception))
         https.assert_not_called()
 
+    def test_missing_key_without_console_stops_before_launch(self):
+        with open(os.devnull, encoding="utf-8") as null, \
+                patch.dict(os.environ, {gateway.URL_VAR: BASE}, clear=True), \
+                patch("getpass.getpass", return_value="") as prompt, \
+                patch.object(launcher, "app_alias") as alias, \
+                patch.object(launcher, "environment") as environment:
+            for stream in (null, None):
+                with patch.object(sys, "stdin", stream), patch.object(sys, "__stdin__", stream):
+                    with self.assertRaisesRegex(gateway.GatewayError, gateway.KEY_VAR):
+                        launcher.start()
+            prompt.assert_not_called()
+            alias.assert_not_called()
+            environment.assert_not_called()
+
+    @patch("launch_desktop.can_prompt", return_value=True)
+    def test_interactive_launcher_keeps_hidden_input(self, can_prompt):
+        key = secrets.token_urlsafe(24)
+        with patch.dict(os.environ, {gateway.URL_VAR: BASE}, clear=True), \
+                patch("getpass.getpass", return_value=key) as prompt, \
+                patch.object(launcher, "app_alias"), \
+                patch.object(launcher, "environment", side_effect=gateway.GatewayError("stop")) as env:
+            with self.assertRaisesRegex(gateway.GatewayError, "stop"):
+                launcher.start()
+        can_prompt.assert_called_once()
+        prompt.assert_called_once()
+        env.assert_called_once_with(launcher.STATE, BASE, key)
+
     def test_catalog(self):
         self.assertTrue(gateway.supported(CATALOG, "sonnet", "max"))
         self.assertFalse(gateway.supported(CATALOG, "sonnet", "low"))

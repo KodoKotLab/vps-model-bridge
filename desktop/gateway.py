@@ -40,8 +40,8 @@ def endpoint(value):
 def validate_key(key):
     if (not isinstance(key, str) or len(key) < MIN_KEY_LENGTH
             or not key.isascii() or not key.isprintable() or " " in key):
-        raise GatewayError(f"Enter a gateway key of at least {MIN_KEY_LENGTH} printable ASCII characters "
-                           "without spaces or a Bearer prefix.")
+        raise GatewayError(f"Enter a gateway key or set {KEY_VAR}. Use at least {MIN_KEY_LENGTH} "
+                           "printable ASCII characters without spaces or a Bearer prefix.")
     return key
 
 
