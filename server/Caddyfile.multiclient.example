@@ -1,0 +1,12 @@
+# Codex Desktop, DeepSeek Harness (DSH) and OpenCode.
+# Replace the reserved example host with your gateway's DNS name.
+gateway.example.invalid {
+	@clients path /api/v1/codex/models /api/v1/responses /api/v1/usage /api/v1/models /api/v1/chat/completions
+	handle @clients {
+		uri strip_prefix /api
+		reverse_proxy 127.0.0.1:8787
+	}
+	handle {
+		respond 404
+	}
+}

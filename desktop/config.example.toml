@@ -1,0 +1,27 @@
+model_provider = "vps-bridge"
+model = "sonnet"
+model_reasoning_effort = "high"
+web_search = "disabled"
+cli_auth_credentials_store = "file"
+
+[analytics]
+enabled = false
+
+[features]
+api_key_model_discovery = true
+js_repl = false
+
+[desktop]
+enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[model_providers.vps-bridge]
+name = "VPS Model Bridge"
+base_url = "https://gateway.example.invalid/api/v1"
+env_key = "CLAUDE_VPS_API_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+model_catalog_url = "https://gateway.example.invalid/api/v1/codex/models"
+
+[shell_environment_policy]
+exclude = ["CLAUDE_VPS_API_KEY"]

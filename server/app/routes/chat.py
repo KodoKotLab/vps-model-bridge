@@ -1,0 +1,158 @@
+"""Chat Completions, shared with the Responses event translator."""
+import asyncio
+from contextlib import aclosing
+import json
+import time
+from uuid import uuid4
+
+import anyio
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
+
+from app import cli
+from app.config import LEVELS
+from app.errors import HEADERS, OpenAIError
+from app.openai_models import ChatCompletionRequest
+
+router = APIRouter()
+BODY_LIMIT = 16 * 1024 * 1024
+
+
+class EventStream(StreamingResponse):
+    """Release resources even if the client disconnects before the first byte."""
+
+    def __init__(self, source, release=None):
+        super().__init__(source, media_type="text/event-stream", headers=HEADERS)
+        self.release = release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await self.body_iterator.aclose()
+            finally:
+                if self.release:
+                    self.release()
+
+
+async def read_body(request):
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > BODY_LIMIT:
+            raise OpenAIError("Input is too large", status_code=413)
+        payload.extend(chunk)
+    try:
+        body = json.loads(payload)
+        if isinstance(body, dict):
+            json.dumps(body, allow_nan=False, ensure_ascii=False).encode()
+            return body
+    except (ValueError, RecursionError):
+        pass
+    raise OpenAIError("Expected a JSON object")
+
+
+def parse(body, settings):
+    if body.get("model") not in settings.chat_models:
+        raise OpenAIError("Model unavailable", code="model_not_found", param="model")
+    if body.get("n", 1) != 1:
+        raise OpenAIError("Only one response is supported", param="n")
+    try:
+        req = ChatCompletionRequest.model_validate(body)
+    except (ValidationError, RecursionError):
+        raise OpenAIError("Check text messages and function definitions") from None
+    if req.effort == "none":
+        req.effort = None
+    if req.effort is not None and req.effort not in LEVELS:
+        raise OpenAIError("Unknown effort", code="unsupported_reasoning_effort")
+    if req.tool_choice == "none":
+        req.tools = None
+    options = body.get("stream_options")
+    req.include_usage = isinstance(options, dict) and options.get("include_usage") is True
+    return req
+
+
+def call_item(call):
+    return {"id": call.id, "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments}}
+
+
+def envelope(req, stream):
+    return {"id": "chatcmpl-" + uuid4().hex, "created": int(time.time()),
+            "object": "chat.completion.chunk" if stream else "chat.completion",
+            "model": req.model}
+
+
+async def output(settings, req):
+    try:
+        async with asyncio.timeout(settings.timeout):
+            async with aclosing(cli.generate(settings, req)) as source:
+                async for part in source:
+                    yield part
+    except TimeoutError:
+        raise OpenAIError("CLI timed out", code="timeout", status_code=504) from None
+    except cli.UpstreamFailure as error:
+        code = str(error)
+        raise OpenAIError("CLI request failed", status_code=429 if code == "rate_limit_exceeded" else 502,
+                          code=code, type="upstream_error") from None
+    except Exception:
+        raise OpenAIError("CLI unavailable", code="server_error", status_code=502) from None
+
+
+def sse(data):
+    return "data: " + json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n\n"
+
+
+async def stream(settings, req):
+    header = envelope(req, True)
+
+    def chunk(delta, reason=None):
+        return sse({**header, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
+
+    yield chunk({"role": "assistant"})
+    calls = 0
+    try:
+        async with aclosing(output(settings, req)) as source:
+            async for event in source:
+                if isinstance(event, str):
+                    yield chunk({"content": event})
+                elif isinstance(event, cli.ToolCall):
+                    yield chunk({"tool_calls": [{"index": calls, **call_item(event)}]})
+                    calls += 1
+                elif isinstance(event, cli.End):
+                    yield chunk({}, event.reason)
+                    if req.include_usage:
+                        yield sse({**header, "choices": [], "usage": event.usage})
+    except OpenAIError as error:
+        yield sse({"error": error.error})
+    yield "data: [DONE]\n\n"
+
+
+async def chat_completions(req, request):
+    settings = request.app.state.settings
+    if req.stream:
+        return EventStream(stream(settings, req))
+    text, calls = [], []
+    async with aclosing(output(settings, req)) as source:
+        async for part in source:
+            if isinstance(part, str):
+                text.append(part)
+            elif isinstance(part, cli.ToolCall):
+                calls.append(call_item(part))
+            elif isinstance(part, cli.End):
+                message = {"role": "assistant", "content": "".join(text) or None}
+                if calls:
+                    message["tool_calls"] = calls
+                return JSONResponse({
+                    **envelope(req, False),
+                    "choices": [{"index": 0, "message": message, "finish_reason": part.reason}],
+                    "usage": part.usage,
+                }, headers=HEADERS)
+    raise OpenAIError("CLI disconnected", status_code=502, code="upstream_disconnected")
+
+
+@router.post("/v1/chat/completions")
+async def chat(request: Request):
+    return await chat_completions(parse(await read_body(request), request.app.state.settings), request)

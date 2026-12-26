@@ -1,0 +1,131 @@
+"""Offline unit tests. Do not start Desktop, read an account or contact a gateway."""
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+import gateway
+import launch_desktop as launcher
+
+BASE = "https://gateway.test:8443/api/v1"
+CATALOG = {"models": [{"slug": "sonnet", "visibility": "list", "supported_in_api": True,
+                       "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]}]}
+
+
+class GatewayTests(unittest.TestCase):
+    def test_explicit_origin(self):
+        self.assertEqual(gateway.endpoint(BASE + "/"), BASE)
+        for value in (None, "", gateway.SAMPLE, "http://host/v1", "https://user@host/v1",
+                      BASE + "#frag", BASE + "?x", BASE + "\n", BASE + "/../v1",
+                      "https://host:99999/v1", "https://host\\other/v1", "https://host/api"):
+            with self.subTest(value=value), self.assertRaises(gateway.GatewayError):
+                gateway.endpoint(value)
+
+    def test_invalid_key(self):
+        for key in ("", None, "\n", "two words", "a\r\nb", "🔑"):
+            with self.assertRaises(gateway.GatewayError):
+                gateway.validate_key(key)
+
+    def test_catalog(self):
+        self.assertTrue(gateway.supported(CATALOG, "sonnet", "max"))
+        self.assertFalse(gateway.supported(CATALOG, "sonnet", "low"))
+        self.assertFalse(gateway.supported(CATALOG, "opus", "max"))
+        self.assertFalse(gateway.supported({}, "sonnet", "high"))
+        no_effort = {"models": [dict(CATALOG["models"][0], supported_reasoning_levels=[])]}
+        self.assertTrue(gateway.supported(no_effort, "sonnet", "none"))
+        self.assertFalse(gateway.supported(no_effort, "sonnet", "low"))
+
+    @patch("gateway.http.client.HTTPSConnection")
+    def test_get_only_configured_path(self, https):
+        conn = https.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.read.return_value = json.dumps(CATALOG).encode()
+        key = secrets.token_urlsafe(32)
+        self.assertEqual(gateway.fetch(BASE, key, gateway.CATALOG), CATALOG)
+        https.assert_called_once_with("gateway.test", port=8443, timeout=10)
+        self.assertEqual(conn.request.call_args.args, ("GET", "/api/v1/codex/models"))
+        self.assertTrue(conn.request.call_args.kwargs["headers"]["Authorization"].endswith(key))
+        conn.close.assert_called_once()
+
+    @patch("gateway.http.client.HTTPSConnection")
+    def test_redirect_is_rejected(self, https):
+        key = secrets.token_urlsafe(32)
+        conn = https.return_value
+        conn.getresponse.return_value.status = 302
+        with self.assertRaisesRegex(gateway.GatewayError, "^HTTP 302$"):
+            gateway.fetch(BASE, key, gateway.USAGE)
+        self.assertEqual(conn.request.call_count, 1)
+        conn.close.assert_called_once()
+
+    @patch("gateway.http.client.HTTPSConnection")
+    def test_bound_snapshot_size(self, https):
+        response = https.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b" " * 65537
+        with self.assertRaises(gateway.GatewayError):
+            gateway.fetch(BASE, secrets.token_urlsafe(32), gateway.USAGE)
+
+    @patch("launch_desktop.fetch", return_value=CATALOG)
+    def test_private_profile(self, fetch):
+        key = secrets.token_urlsafe(32)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_HOME": "foreign"}):
+            state = Path(tmp).resolve() / ".local"
+            env = launcher.environment(state, BASE, key)
+            self.assertEqual(env["CODEX_HOME"], str(state / "profile"))
+            self.assertEqual(env["CODEX_ELECTRON_USER_DATA_PATH"], str(state / "user-data"))
+            self.assertEqual(os.environ["CODEX_HOME"], "foreign")
+            self.assertTrue(env[gateway.KEY_VAR] == key)
+            config = state / "profile/config.toml"
+            text = config.read_text(encoding="utf-8")
+            self.assertFalse(key in text)
+            self.assertIn(BASE + gateway.CATALOG, text)
+            self.assertIn('"max"', text)
+            config.write_text(text.replace('effort = "high"', 'effort = "max"'), encoding="utf-8")
+            launcher.environment(state, BASE, key)
+            self.assertIn('effort = "max"', config.read_text(encoding="utf-8"))
+            config.write_text(text.replace("gateway.test", "other.test"), encoding="utf-8")
+            fetch.reset_mock()
+            with self.assertRaises(gateway.GatewayError):
+                launcher.environment(state, BASE, key)
+            fetch.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows quota meter")
+class QuotaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import limits
+        cls.meter = limits
+
+    def test_remaining(self):
+        self.assertEqual(self.meter.QUOTA_TITLE, "Лимиты Claude")
+        data = self.meter.normalize({"updated_at": 1000, "five_hour": {"used_percentage": 12.5},
+                                    "seven_day": {"used_percentage": 85.09, "resets_at": 3000}})
+        state, rows = self.meter.display_info(data, 1010)
+        self.assertEqual(state, "")
+        self.assertEqual([self.meter.percent(row[3]) for row in rows], ["87,5%", "14,91%"])
+        self.assertEqual([row[-1] for row in rows], ["green", "red"])
+
+    def test_stale_expired_and_missing(self):
+        data = self.meter.normalize({"updated_at": 1000, "five_hour": {"used_percentage": 0, "resets_at": 1100}})
+        self.assertEqual(self.meter.display_info(data, 1010)[1][0][3], Decimal("100"))
+        state, rows = self.meter.display_info(data, 1950)
+        self.assertTrue(state)
+        self.assertEqual([row[3] for row in rows], [None, None])
+        self.assertEqual(self.meter.percent(None), "—")
+
+    def test_invalid_percentages(self):
+        for value in (True, -1, 101, "20", None, Decimal("NaN")):
+            data = self.meter.normalize({"five_hour": {"used_percentage": value}})
+            self.assertIsNone(data["five_hour"][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

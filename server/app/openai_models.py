@@ -1,0 +1,104 @@
+"""Only the fields the text bridge understands cross the protocol boundary."""
+import json
+from typing import Literal
+
+from pydantic import AliasChoices, BaseModel, Field, StrictBool, field_validator, model_validator
+
+
+class Definition(BaseModel):
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    description: str | None = None
+    parameters: dict = Field(default_factory=lambda: {"type": "object", "properties": {}})
+
+    @field_validator("parameters")
+    @classmethod
+    def object_schema(cls, schema):
+        if schema.get("type", "object") != "object":
+            raise ValueError("Expected object schema")
+        return {"type": "object", **schema}
+
+
+class Tool(BaseModel):
+    type: Literal["function"] = "function"
+    function: Definition
+
+
+class Invocation(BaseModel):
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    arguments: str
+
+    @field_validator("arguments")
+    @classmethod
+    def object_args(cls, value):
+        args = json.loads(value)
+        if not isinstance(args, dict):
+            raise ValueError("Expected object arguments")
+        json.dumps(args, allow_nan=False)
+        return value
+
+
+class Call(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    type: Literal["function"] = "function"
+    function: Invocation
+
+
+class Message(BaseModel):
+    role: Literal["user", "assistant", "system", "developer", "tool"]
+    content: str | None = None
+    tool_calls: list[Call] | None = None
+    tool_call_id: str | None = None
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def text_parts(cls, content):
+        if isinstance(content, list):
+            if not all(isinstance(part, dict) and part.get("type") == "text"
+                       and isinstance(part.get("text"), str) for part in content):
+                raise ValueError("Only text content is supported")
+            return "\n".join(part["text"] for part in content)
+        return content
+
+    @model_validator(mode="after")
+    def check_role(self):
+        if self.tool_calls and self.role != "assistant":
+            raise ValueError("Only assistants issue calls")
+        if (self.role == "tool") != bool(self.tool_call_id):
+            raise ValueError("Expected a matching tool_call_id")
+        if self.content is None and not self.tool_calls:
+            raise ValueError("Empty message")
+        return self
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str | None = None
+    messages: list[Message] = Field(min_length=1)
+    tools: list[Tool] | None = None
+    tool_choice: Literal["auto", "none"] | None = None
+    stream: StrictBool = False
+    effort: str | None = Field(default=None, validation_alias=AliasChoices("effort", "reasoning_effort"))
+    include_usage: bool = False
+    # True only for a trusted conversion of top-level Responses instructions.
+    _has_instructions: bool = False
+
+    @model_validator(mode="after")
+    def check_history(self):
+        names = [entry.function.name for entry in self.tools or ()]
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate tool")
+        pending, used = set(), set()
+        for row in self.messages:
+            if row.role == "tool":
+                if row.tool_call_id not in pending:
+                    raise ValueError("Unmatched result")
+                pending.remove(row.tool_call_id)
+            elif pending:
+                raise ValueError("Missing tool result")
+            for call in row.tool_calls or ():
+                if call.id in used:
+                    raise ValueError("Reused tool identifier")
+                used.add(call.id)
+                pending.add(call.id)
+        if pending or not any(m.role == "user" and m.content.strip() for m in self.messages):
+            raise ValueError("Full history with a user message is required")
+        return self
