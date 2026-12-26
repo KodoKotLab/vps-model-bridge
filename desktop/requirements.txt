@@ -1,1 +1,8 @@
-pywin32==312 ; sys_platform == "win32"
+# CPython 3.12. Accept only the listed PyPI wheels.
+--require-hashes
+--only-binary=:all:
+
+pywin32==312 ; sys_platform == "win32" \
+    --hash=sha256:dab4f65ac9c4e48400a2a0530c46c3c579cd5905ecd11b80692373915269208b \
+    --hash=sha256:b457f6d628a47e8a7346ce22acb7e1a46a4a78b52e1d17e1af56871bd19a93bc \
+    --hash=sha256:6017c58e12f6809fbb0555b75df144c2922a9ffd18e4b9b5afa863b6c1a9d950

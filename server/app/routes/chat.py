@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import anyio
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from app import cli
@@ -36,6 +36,40 @@ class EventStream(StreamingResponse):
             finally:
                 if self.release:
                     self.release()
+
+
+class Disconnected(Response):
+    """The ASGI server already reported a closed connection. Do not send a reply."""
+
+    async def __call__(self, scope, receive, send):
+        return
+
+
+async def collect_json(request, collect, *args):
+    """Watch for disconnects only after read_body has consumed the entire body."""
+    async def listen(cancel):
+        try:
+            while (await request.receive())["type"] != "http.disconnect":
+                await asyncio.sleep(0)
+        except OSError:
+            pass  # The connection has already closed.
+        cancel.cancel()
+
+    # Keep generation in this task so cancellation unwinds each aclosing()
+    # and the CLI's shielded shutdown before we release the request.
+    with anyio.CancelScope() as generation:
+        listener = asyncio.create_task(listen(generation))
+        try:
+            # A disconnect may already be queued behind the final body chunk.
+            await anyio.lowlevel.checkpoint()
+            return await collect(*args)
+        finally:
+            listener.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({listener})
+            if not listener.cancelled():
+                listener.result()
+    return Disconnected(status_code=499)
 
 
 async def read_body(request):
@@ -107,6 +141,8 @@ async def output(settings, req):
                     raise TimeoutError
                 async with asyncio.timeout_at(deadline):
                     part = await anext(source, None)
+                # A disconnect can arrive while the CLI is in shielded cleanup.
+                await anyio.lowlevel.checkpoint_if_cancelled()
                 if part is None:
                     return
                 yield part
@@ -155,6 +191,10 @@ async def chat_completions(req, request):
     settings = request.app.state.settings
     if req.stream:
         return EventStream(stream(settings, req))
+    return await collect_json(request, chat_json, settings, req)
+
+
+async def chat_json(settings, req):
     text, calls = [], []
     async with aclosing(output(settings, req)) as source:
         async for part in source:

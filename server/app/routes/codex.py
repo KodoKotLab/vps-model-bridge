@@ -125,6 +125,14 @@ async def responses(request: Request):
     stream = relay(upstream.body_iterator, req, names, ledger, transaction)
     if body.get('stream'):
         return chat.EventStream(encode(stream), release=lambda: ledger.release(transaction))
+    try:
+        return await chat.collect_json(request, response_json, stream)
+    finally:
+        # Even cancellation before relay's first iteration must free this claim.
+        ledger.release(transaction)
+
+
+async def response_json(stream):
     async with aclosing(stream):
         async for event in stream:
             if event['type'] == 'response.failed':

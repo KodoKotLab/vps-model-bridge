@@ -1,4 +1,4 @@
-// Claude VPS usage. The window receives only a status and normalized numbers.
+// VPS Model Bridge usage. The window receives only a status and normalized numbers.
 import { execFile } from "node:child_process";
 import { win32 } from "node:path";
 

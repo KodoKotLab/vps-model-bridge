@@ -1,5 +1,5 @@
 // OpenCode 2.x server plugin for the Windows user who runs OpenCode.
-// Only supply a missing credential for this exact Claude VPS endpoint.
+// Only supply a missing credential for this exact VPS Model Bridge endpoint.
 import { execFile } from "node:child_process";
 import { win32 } from "node:path";
 

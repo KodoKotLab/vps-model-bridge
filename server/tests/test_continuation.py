@@ -250,3 +250,93 @@ def test_asgi_client_receives_call_then_disconnects(scenario):
     data["input"].extend([call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}])
     assert client.post(URL, json=data).status_code == 200
     assert client.post(URL, json=data).status_code == 400
+
+
+async def json_request(app, path, body, disconnected, send):
+    """ASGI with a split body, then a real wait for the disconnect signal."""
+    scope = {
+        "type": "http", "asgi": {"spec_version": "2.4"}, "method": "POST", "path": path,
+        "query_string": b"", "headers": [(b"authorization", b"Bearer " + app.state.settings.api_key.encode())],
+    }
+    data = json.dumps(body).encode()
+    chunks = iter([{"type": "http.request", "body": data[:4], "more_body": True},
+                   {"type": "http.request", "body": data[4:]}])
+    listener_done = asyncio.Event()
+
+    async def receive():
+        chunk = next(chunks, None)
+        if chunk is not None:
+            return chunk
+        try:
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+        finally:
+            listener_done.set()
+
+    try:
+        await asyncio.wait_for(app(scope, receive, send), timeout=3)
+    finally:
+        assert listener_done.is_set()
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", URL])
+@pytest.mark.parametrize("options", [{}, {"stream": False}], ids=["default", "explicit"])
+def test_json_early_disconnect(scenario, monkeypatch, path, options):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    body = (issue(finish=False) if path == URL else
+            {"model": "sonnet", "messages": [{"role": "user", "content": "hello"}]})
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def paused(*args):
+        try:
+            yield json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "a"}}})
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    async def send(message):
+        pytest.fail("tried to send after http.disconnect")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "lines", paused)
+        asyncio.run(json_request(client.app, path, body | options, started, send))
+    assert started.is_set() and closed.is_set()
+    assert not ledger.claimed
+    if path == URL:
+        call_id = body["input"][-1]["call_id"]
+        assert not ledger.completed(call_id)
+        assert client.post(URL, json=body | options).status_code == 200
+        assert ledger.completed(call_id)
+        assert client.post(URL, json=body | options).json()["error"]["code"] == "duplicate_call_id"
+
+
+def test_json_disconnect_already_queued(scenario):
+    client, issue, sent = scenario
+    body = issue(finish=False)
+    gone = asyncio.Event()
+    gone.set()
+
+    async def send(message):
+        pytest.fail("tried to send after http.disconnect")
+
+    asyncio.run(json_request(client.app, URL, body, gone, send))
+    assert len(sent) == 1 and not client.app.state.codex_calls.claimed
+    assert client.post(URL, json=body).status_code == 200
+
+
+def test_json_lost_response_keeps_confirmed_result(scenario):
+    client, issue, sent = scenario
+    body = issue(finish=False)
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("lost response")
+
+    with pytest.raises(OSError, match="lost response"):
+        asyncio.run(json_request(client.app, URL, body, asyncio.Event(), send))
+    assert client.app.state.codex_calls.completed(body["input"][-1]["call_id"])
+    retry = client.post(URL, json=body)
+    assert retry.status_code == 400 and retry.json()["error"]["code"] == "duplicate_call_id"
+    assert len(sent) == 2

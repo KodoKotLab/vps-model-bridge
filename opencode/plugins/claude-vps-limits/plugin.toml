@@ -1,7 +1,7 @@
 id = "claude-vps-limits"
-name = "Claude VPS · Остаток лимитов"
-version = "1.0.5"
+name = "VPS Model Bridge · Остаток лимитов"
+version = "1.0.6"
 contract = "1.22"
 entry = "init.js"
-description = "Остаток за 5 часов и 7 дней рядом с выбором модели Claude VPS."
+description = "Остаток лимитов Claude за 5 часов и 7 дней рядом с выбором модели."
 capabilities = ["server-rpc"]

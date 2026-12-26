@@ -86,12 +86,16 @@ def child_env(folder):
 async def lines(settings, req):
     with tempfile.TemporaryDirectory(dir=settings.workdir, prefix="turn-") as tmp:
         folder = Path(tmp).resolve()
-        proc = await asyncio.create_subprocess_exec(
-            *build_command(settings, req, folder), cwd=folder, env=child_env(folder),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024,
-        )
+        # Acquire the process handle before a disconnect can interrupt startup.
+        # The finally block below can then always terminate and reap the child.
+        with anyio.CancelScope(shield=True):
+            proc = await asyncio.create_subprocess_exec(
+                *build_command(settings, req, folder), cwd=folder, env=child_env(folder),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024,
+            )
         try:
+            await anyio.lowlevel.checkpoint_if_cancelled()
             proc.stdin.write(transcript(req))
             await proc.stdin.drain()
             proc.stdin.close()

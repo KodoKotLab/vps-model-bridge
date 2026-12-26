@@ -93,12 +93,12 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function timing(now) {
     if (status === "invalid_key")
-      return { stale: true, note: "Для ключа Claude VPS нужны минимум 32 печатных символа ASCII без пробелов." };
+      return { stale: true, note: "Ключ шлюза должен содержать минимум 32 печатных символа ASCII без пробелов." };
     const age = snapshot.updated ? now - snapshot.updated : -1000;
     const stale = status !== "ok" || age < -60 || age > 900;
     const messages = {
-      loading: "Получаем данные…", missing: "Ключ Claude VPS не найден",
-      auth: "Проверьте ключ Claude VPS", offline: "Нет связи с VPS",
+      loading: "Получаем данные…", missing: "Ключ шлюза не найден",
+      auth: "Проверьте ключ шлюза", offline: "Нет связи с VPS",
       service: "Нет ответа от службы OpenCode", invalid: "Некорректный ответ VPS",
     };
     let note = age < -60 ? "Время снимка неизвестно" : age < 60 ? "Данные за последнюю минуту" :
@@ -113,7 +113,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   ctx.AddPopover({
-    id: "details", title: "Остаток лимитов Claude VPS", width: 332,
+    id: "details", title: "Остаток лимитов Claude", width: 332,
     render: (view) => {
       const now = Math.floor(system.Now() / 1000);
       return view.Memo("details", changed.Version(), () => {
@@ -135,7 +135,7 @@ module.exports = plugin.defineWindow((ctx) => {
         };
         return ui.col({ w: "full", pad: 14, gap: 14 }, [
           ui.row({ align: "center", justify: "between", w: "full" }, [
-            ui.text("Лимиты Claude VPS", { color: "text-strong", size: 14, weight: "semibold" }),
+            ui.text("Лимиты Claude", { color: "text-strong", size: 14, weight: "semibold" }),
             ui.button({ key: "reload", size: "small", text: busy ? "Загрузка…" : "Обновить",
               variant: "outline", disabled: busy, onPress: view.Handler(() => task.spawn(refresh)) }),
           ]),
@@ -169,8 +169,8 @@ module.exports = plugin.defineWindow((ctx) => {
           key: "claude-limits", h: 24, px: compact ? 3 : 7, gap: compact ? 5 : 8,
           align: "center", radius: 7, hover: "surface-hover", press: "surface-press",
           label: status === "invalid_key" ? info.note :
-            "Остаток Claude VPS за 5 часов " + percent(short) + ", за неделю " + percent(week) + ". " + info.note,
-          role: "button", help: status === "invalid_key" ? info.note : "Лимиты Claude VPS и время сброса",
+            "Остаток лимитов Claude за 5 часов " + percent(short) + ", за неделю " + percent(week) + ". " + info.note,
+          role: "button", help: status === "invalid_key" ? info.note : "Лимиты Claude и время сброса",
           helpSide: "top", focusable: true, cursor: "pointer",
           onPress: view.Handler(show),
         }, status === "invalid_key" ? [

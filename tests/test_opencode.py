@@ -34,6 +34,8 @@ class OpenCodeTests(unittest.TestCase):
         self.assertIn(BASE + "/chat/completions", output["plugins/claude-vps-windows.js"])
         self.assertNotIn("CLAUDE_VPS_API_KEY", output["plugins/claude-vps-limits/init.js"])
         manifest = tomllib.loads(output["plugins/claude-vps-limits/plugin.toml"])
+        self.assertEqual(manifest["id"], "claude-vps-limits")
+        self.assertEqual(manifest["name"], "VPS Model Bridge · Остаток лимитов")
         self.assertEqual(manifest["capabilities"], ["server-rpc"])
         self.assertEqual(manifest["entry"], "init.js")
 
@@ -42,6 +44,7 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(list(config), ["providers"])
         self.assertEqual(list(config["providers"]), ["claude-vps"])
         provider = config["providers"]["claude-vps"]
+        self.assertEqual(provider["name"], "VPS Model Bridge")
         self.assertEqual(provider["settings"], {"baseURL": BASE})
         self.assertEqual(provider["env"], ["CLAUDE_VPS_API_KEY"])
         self.assertEqual(set(provider["models"]), {"sonnet", "opus", "haiku"})

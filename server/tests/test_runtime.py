@@ -493,6 +493,41 @@ def test_finished_cli_does_not_time_out_during_final_send(settings, monkeypatch)
     assert "timeout" not in stream and stream.endswith("data: [DONE]\n\n")
 
 
+def test_json_disconnect_during_cli_startup(settings, monkeypatch):
+    starting, gone = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Request:
+        async def receive(self):
+            await starting.wait()
+            gone.set()
+            return {"type": "http.disconnect"}
+
+    class Process:
+        returncode = None
+
+        def kill(self):
+            calls.append("kill")
+
+        async def communicate(self):
+            await asyncio.sleep(0)
+            calls.append("reap")
+
+    async def create(*args, **kwargs):
+        starting.set()
+        await gone.wait()
+        return Process()  # No stdin. The request should be cancelled before writing.
+
+    async def run():
+        req = ChatCompletionRequest.model_validate(BODY)
+        return await asyncio.wait_for(chat.collect_json(Request(), chat.chat_json, settings, req), timeout=3)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    assert isinstance(asyncio.run(run()), chat.Disconnected)
+    assert calls == ["kill", "reap"]
+    assert not list(settings.workdir.glob("turn-*"))
+
+
 def test_cancel_waiting_for_cli_propagates(settings, monkeypatch):
     async def read():
         waiting = asyncio.Event()
