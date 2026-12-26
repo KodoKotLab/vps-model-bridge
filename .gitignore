@@ -1,6 +1,7 @@
 # Local state and build products
 .local/
 .venv/
+node_modules/
 venv/
 build/
 dist/
@@ -49,6 +50,9 @@ id_ed25519*
 .opencode/
 opencode.json
 opencode.jsonc
+claude-vps.jsonc
+service.json
+*.dpapi
 cordis.patch.yml
 cordis.patch.yaml
 auth.json

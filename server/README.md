@@ -44,6 +44,8 @@ python -I -B server/run.py
 | GET | `/api/v1/models` | `/v1/models` | Список моделей Chat Completions для автоматического обнаружения |
 | POST | `/api/v1/chat/completions` | `/v1/chat/completions` | Ответы для DSH и OpenCode |
 
+Для [расширений OpenCode](../opencode/README.md) нужны Chat Completions и маршрут `/usage`. Индикатор показывает остаток из последнего события лимитов Claude Code. Клиент с готовым списком моделей может работать без запроса `GET /models`.
+
 Caddy [выбирает маршрут](https://caddyserver.com/docs/caddyfile/directives/handle), [убирает префикс](https://caddyserver.com/docs/caddyfile/directives/uri) `/api` и [передаёт запрос шлюзу](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). Остальные пути дают `404`. Сохраните заголовок `Authorization` и передачу SSE. Порт приложения должен оставаться доступным только локально.
 
 Проверьте синтаксис выбранного файла перед применением. После подключения домена оба запроса без ключа в варианте для трёх клиентов должны вернуть `401`.
@@ -67,6 +69,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://gateway.example.invalid/api/v1
 | `CCI_CODEX_HAIKU_EFFORTS` | Haiku в Codex | `low,medium,high` |
 | `CCI_CODEX_FABLE_EFFORTS` | Fable в Codex | Пустая строка |
 | `CCI_CHAT_MODELS` | Модели в Chat Completions | `sonnet,opus,haiku` |
+
+Шаблон OpenCode отправляет выбранный уровень в поле `reasoning_effort` запроса Chat Completions. Шлюз принимает `low`, `medium`, `high`, `xhigh` и `max`. Переменные `CCI_CODEX_*_EFFORTS` управляют каталогом Codex. Если у модели ограниченный набор уровней, отредактируйте также `variants` в профиле OpenCode.
 
 Для каталога Codex пустая строка скрывает модель. Значение `none` оставляет модель без выбора усилия. Сервер передаёт CLI идентификатор через `--model` и выбранный уровень через `--effort`. При `none` параметр усилия опускается. Для примера с ограниченным набором моделей выполните перед запуском
 

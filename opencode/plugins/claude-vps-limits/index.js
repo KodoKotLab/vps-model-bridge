@@ -1,0 +1,98 @@
+// Claude VPS usage. The window receives normalized numbers only.
+import { execFile } from "node:child_process";
+import { win32 } from "node:path";
+
+const id = "claude-vps-limits";
+const endpoint = "https://gateway.example.invalid/api/v1/usage";
+const percent = { type: "number", minimum: 0, maximum: 100 };
+const timestamp = { type: "integer", minimum: 1, maximum: 253402289000 };
+const methods = {
+  usage: {
+    input: { type: "object", additionalProperties: false },
+    output: {
+      type: "object", required: ["state"], additionalProperties: false,
+      properties: {
+        state: { type: "string", enum: ["ok", "missing", "auth", "offline", "invalid"] },
+        updated: timestamp, five: percent, week: percent,
+        fiveReset: timestamp, weekReset: timestamp,
+      },
+    },
+  },
+};
+
+function credential() {
+  const key = process.env.CLAUDE_VPS_API_KEY?.trim();
+  if (key) return key;
+  // A Windows updater can start the service without the user environment.
+  const root = process.env.SystemRoot || process.env.SYSTEMROOT;
+  if (process.platform !== "win32" || !root || !win32.isAbsolute(root)) return;
+  const system32 = win32.join(root, "System32");
+  return new Promise(resolve => {
+    execFile(win32.join(system32, "reg.exe"),
+      ["query", "HKCU\\Environment", "/v", "CLAUDE_VPS_API_KEY"],
+      { cwd: system32, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 16384 },
+      (err, output) => resolve(err ? undefined :
+        /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+REG_SZ[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output)?.[1]));
+  });
+}
+
+function validTime(t) {
+  return Number.isInteger(t) && t > 0 && t <= 253402289000;
+}
+
+function normalize(data, now) {
+  if (!data || typeof data !== "object" || !("five_hour" in data || "seven_day" in data))
+    return { state: "invalid" };
+  const out = { state: "ok" };
+  if (validTime(data.updated_at)) out.updated = data.updated_at;
+  for (const [source, target] of [["five_hour", "five"], ["seven_day", "week"]]) {
+    const item = data[source];
+    const used = item?.used_percentage;
+    if (!Number.isFinite(used) || used < 0 || used > 100) continue;
+    if (item.resets_at != null) {
+      if (!validTime(item.resets_at) || item.resets_at <= now) continue;
+      out[target + "Reset"] = item.resets_at;
+    }
+    out[target] = Math.round((100 - used) * 100) / 100;
+  }
+  return out;
+}
+
+async function download() {
+  try {
+    if (new URL(endpoint).hostname.endsWith(".invalid")) return { state: "invalid" };
+    const key = await credential();
+    if (!key) return { state: "missing" };
+    const res = await fetch(endpoint, {
+      method: "GET", redirect: "error", cache: "no-store",
+      headers: { Accept: "application/json", Authorization: "Bearer " + key },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.status === 401 || res.status === 403) return { state: "auth" };
+    if (!res.ok) return { state: "offline" };
+    if (Number(res.headers.get("content-length")) > 65536) return { state: "invalid" };
+    return normalize(await res.json(), Date.now() / 1000);
+  } catch {
+    return { state: "offline" };
+  }
+}
+
+// Reuse the same request for multiple windows without storing usage on disk.
+let pending, last, at = 0;
+async function usage() {
+  const elapsed = Date.now() - at;
+  if (last && elapsed >= 0 && elapsed < 5000) return last;
+  if (!pending) pending = download().then(result => {
+    at = Date.now();
+    last = result;
+    pending = undefined;
+    return result;
+  });
+  return pending;
+}
+export default {
+  id,
+  async setup(ctx) {
+    await ctx.rpc.register({ id, methods, events: {} }, { usage });
+  },
+};

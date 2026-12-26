@@ -1,6 +1,6 @@
 # VPS Model Bridge
 
-**Личный шлюз для Codex Desktop, DeepSeek Harness (DSH) и OpenCode.** На вашем сервере работает установленный Claude Code. Клиенты обращаются к нему через HTTPS. Для Windows есть отдельный профиль Codex Desktop и панель остатка лимитов за 5 часов и 7 дней.
+**Личный шлюз для Codex Desktop, DeepSeek Harness (DSH) и OpenCode.** На вашем сервере работает установленный Claude Code. Клиенты обращаются к нему через HTTPS. В Windows можно запустить отдельный профиль Codex Desktop и подключить [два расширения OpenCode](opencode/README.md). Оба клиента показывают остаток лимитов Claude за 5 часов и 7 дней.
 
 [Сервер](server/README.md) · [DSH](#deepseek-harness) · [OpenCode](#opencode) · [Codex Desktop](#codex-desktop) · [История вызовов](#смена-модели) · [Безопасность](SECURITY.md) · [MIT](LICENSE)
 
@@ -10,7 +10,8 @@ flowchart LR
     E["DSH"] <-->|"Chat Completions"| B
     F["OpenCode"] <-->|"Chat Completions"| B
     B <--> C["Claude Code CLI"]
-    D["Панель Windows"] -->|"GET /usage"| B
+    D["Панель Codex"] -->|"GET /usage"| B
+    F -->|"GET /usage"| B
 ```
 
 Сервер написан на Python и запускает отдельный процесс CLI для каждого запроса генерации. Клиент передаёт историю целиком и выполняет запрошенные функции со своими разрешениями. Шлюз рассчитан на одного владельца, который подключает несколько своих приложений.
@@ -25,7 +26,7 @@ flowchart LR
 | --- | --- | --- |
 | Codex Desktop | `POST /responses`, SSE или JSON | Каталог `GET /codex/models` с индивидуальными уровнями усилия |
 | DeepSeek Harness | `POST /chat/completions` | Ввод вручную или загрузка доступных моделей |
-| OpenCode | `POST /chat/completions` | Явный список моделей или опциональное обнаружение через `GET /models` |
+| [OpenCode](opencode/README.md) | `POST /chat/completions`, `GET /usage` для индикатора | Готовый список трёх моделей с пятью уровнями усилия |
 
 Начальные идентификаторы моделей — `sonnet`, `opus` и `haiku`. Указывайте только доступные вам модели и уровни. Списки на сервере настраивает владелец, автоматической проверки прав учётной записи нет.
 
@@ -39,11 +40,17 @@ flowchart LR
 
 ## OpenCode
 
-Добавьте пользовательского OpenAI-совместимого провайдера с базовым URL шлюза. Например, для ID `vps-bridge` и модели `sonnet` в списке будет `vps-bridge/sonnet`. Ключ подключайте через хранилище учётных данных клиента или поддерживаемую переменную окружения.
+В [комплект для OpenCode Desktop](opencode/README.md) входят провайдер `claude-vps`, автоподключение после обновлений Windows-клиента и индикатор **5 ч · 7 д** рядом с выбором модели. При нажатии на проценты открываются подробности и время сброса. Расширения можно устанавливать по отдельности.
 
-Можно перечислить модели в настройках вручную. Тогда для выбора модели не требуется запрос к `/models`. Для получения списка от шлюза используйте [обнаружение моделей в OpenCode](https://opencode.ai/docs/providers/#gateway-model-discovery).
+Замените демонстрационный адрес своим и выполните из корня проекта в PowerShell
 
-При переносе действующих подключений сохраните идентификаторы провайдеров и проверьте список моделей. Клиентам с другими псевдонимами может понадобиться настройка `CCI_CHAT_MODELS` на сервере.
+```powershell
+py -3.12 -I -B .\opencode\prepare.py --url "https://gateway.example.invalid/api/v1"
+```
+
+Скрипт подготовит комплект в `opencode/.local/` и напечатает путь. Установите [настройки и плагины в профиль](opencode/README.md#2-установите-в-профиль-windows). Ключ шлюза хранится в пользовательской переменной Windows `CLAUDE_VPS_API_KEY`. Для проверки выберите **Claude VPS → Claude Sonnet → High**.
+
+Если вы подключаете [собственного провайдера](https://opencode.ai/docs/providers/#custom-provider) без расширений, можно сохранить существующий ID и перечислить модели вручную или настроить [обнаружение через GET /models](https://opencode.ai/docs/providers/#gateway-model-discovery). Доступные серверу псевдонимы задаёт `CCI_CHAT_MODELS`.
 
 ## Codex Desktop
 
@@ -93,7 +100,8 @@ $env:CLAUDE_VPS_URL = "https://gateway.example.invalid/api/v1"
 | «Пользовательский» или четыре уровня | Проверьте `model_catalog_url` и `desktop.enabled-reasoning-efforts`. Выйдите из отдельного окна через «Файл» → «Выход» и запустите его заново. Сборка Desktop может скрывать часть значений. |
 | `invalid_call_id` | Проверьте, завершены ли вызовы, передана ли история целиком и работает ли тот же процесс шлюза. |
 | `HTTP 502` или `response.failed` | Проверьте доступность команды `claude`, вход в CLI от имени серверного пользователя, модель и уровень усилия. |
-| Панель не видна | Активируйте окно, проверьте Tk, `pywin32` и отсутствие `limits.off`. Локальная диагностика хранится в `desktop/.local/runtime/limits/status.json`. |
+| Панель Codex не видна | Активируйте окно, проверьте Tk, `pywin32` и отсутствие `limits.off`. Локальная диагностика хранится в `desktop/.local/runtime/limits/status.json`. |
+| Лимиты или авторизация OpenCode недоступны | Сверьте ID провайдера, адреса и расположение [расширений OpenCode](opencode/README.md#обновление-и-диагностика). |
 
 ## Проверка и ограничения
 
@@ -103,6 +111,13 @@ $env:CLAUDE_VPS_URL = "https://gateway.example.invalid/api/v1"
 
 ```powershell
 .\desktop\.venv\Scripts\python.exe -I -B .\tests\test_desktop.py
+```
+
+Для проверки комплекта OpenCode достаточно Python 3.12 и Node.js 24. Тесты расширений изолируют обращения к сети, реестру Windows и интерфейсу. Флаг [VM Modules](https://nodejs.org/api/vm.html#class-vmmodule) нужен только в тестах.
+
+```powershell
+py -3.12 -I -B .\tests\test_opencode.py
+node --experimental-vm-modules --test .\tests\opencode.test.cjs
 ```
 
 ## Лицензия
