@@ -1,6 +1,6 @@
 id = "claude-vps-limits"
 name = "Claude VPS · Остаток лимитов"
-version = "1.0.0"
+version = "1.0.1"
 contract = "1.22"
 entry = "init.js"
 description = "Остаток за 5 часов и 7 дней рядом с выбором модели Claude VPS."

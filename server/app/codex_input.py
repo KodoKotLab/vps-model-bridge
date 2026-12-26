@@ -12,7 +12,7 @@ from typing import NoReturn
 from pydantic import ValidationError
 
 from app.errors import OpenAIError
-from app.openai_models import ChatCompletionRequest
+from app.openai_models import ChatCompletionRequest, require_text_format
 
 
 ToolNames = dict[str, tuple[str | None, str]]
@@ -175,6 +175,11 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
             _fail(flag, 'Only stateless foreground requests are supported', 'unsupported_parameter')
     if not isinstance(body.get('stream', False), bool):
         _fail('stream', 'Expected true or false')
+    text = body.get('text')
+    if text is not None:
+        if not isinstance(text, dict):
+            _fail('text', 'Expected an object')
+        require_text_format(text.get('format'), 'text.format')
     reasoning = body.get('reasoning')
     if reasoning is not None and not isinstance(reasoning, dict):
         _fail('reasoning', 'Expected an object')

@@ -1,9 +1,11 @@
 """Offline unit tests. Do not start Desktop, read an account or contact a gateway."""
+from contextlib import closing
 from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -103,6 +105,45 @@ class QuotaTests(unittest.TestCase):
     def setUpClass(cls):
         import limits
         cls.meter = limits
+
+    def test_first_turn_in_new_database_and_existing_history(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
+            watcher = self.meter.Watcher()
+            self.assertFalse(watcher.changed())
+            db = Path(tmp) / "turn_metadata_1.sqlite"
+            db.touch()
+            before_table = self.meter.Watcher()
+            self.assertFalse(before_table.changed())
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, final_agent_ordinal INTEGER)")
+                conn.execute("INSERT INTO turns VALUES (1, 1)")
+                conn.commit()
+            self.assertTrue(before_table.changed())
+            self.assertFalse(before_table.changed())
+            self.assertTrue(watcher.changed())
+            self.assertFalse(watcher.changed())
+            existing = self.meter.Watcher()
+            self.assertFalse(existing.changed())
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("INSERT INTO turns VALUES (2, 1)")
+                conn.commit()
+            # Ensure distinct timestamps even on filesystems with coarse time resolution.
+            stamp = db.stat().st_mtime + 2
+            os.utime(db, (stamp, stamp))
+            self.assertTrue(existing.changed())
+            self.assertTrue(watcher.changed())
+            self.assertFalse(watcher.changed())
+
+    def test_new_database_without_completed_turn(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
+            watcher = self.meter.Watcher()
+            self.assertFalse(watcher.changed())
+            db = Path(tmp) / "turn_metadata_1.sqlite"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, final_agent_ordinal INTEGER)")
+                conn.execute("INSERT INTO turns VALUES (1, NULL)")
+                conn.commit()
+            self.assertFalse(watcher.changed())
 
     def test_remaining(self):
         self.assertEqual(self.meter.QUOTA_TITLE, "Лимиты Claude")

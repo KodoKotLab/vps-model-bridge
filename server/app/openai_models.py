@@ -4,6 +4,14 @@ from typing import Literal
 
 from pydantic import AliasChoices, BaseModel, Field, StrictBool, field_validator, model_validator
 
+from app.errors import OpenAIError
+
+
+def require_text_format(value, param: str) -> None:
+    """Never silently downgrade an output schema to unconstrained text."""
+    if value is not None and value != {"type": "text"}:
+        raise OpenAIError("Only plain text output is supported", code="unsupported_parameter", param=param)
+
 
 class Definition(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")

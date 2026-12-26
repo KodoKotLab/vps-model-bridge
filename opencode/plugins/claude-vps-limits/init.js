@@ -35,6 +35,8 @@ module.exports = plugin.defineWindow((ctx) => {
   let busy = false;
   let closed = false;
   let next = 0;
+  let afterTurn = 0;
+  let cacheUntil = 0;
   let previous = "";
   let lastMinute = -1;
   let lastCheck = 0;
@@ -62,20 +64,28 @@ module.exports = plugin.defineWindow((ctx) => {
       status = "service";
     } finally {
       busy = false;
-      next = system.Now() + (status === "ok" ? 60000 : status === "service" ? 8000 : 30000);
+      const now = system.Now();
+      cacheUntil = now + 5000; // The service caches a completed RPC for five seconds.
+      next = now + (status === "ok" ? 60000 : status === "service" ? 8000 : 30000);
       if (!closed) changed.Fire();
     }
   }
 
   function tick() {
     if (closed) return;
-    if (!active()) { previous = ""; return; }
+    if (!active()) { previous = ""; afterTurn = 0; return; }
     const now = system.Now();
     const dir = composer.Directory() || ".";
     if (previous !== dir) { previous = dir; next = 0; changed.Fire(); }
     const minute = Math.floor(now / 60000);
     if (minute !== lastMinute) { lastMinute = minute; changed.Fire(); }
-    if (!busy && now >= next) task.spawn(refresh);
+    // Keep an idle event pending even when an older RPC updates the periodic timer.
+    if (busy) return;
+    if (afterTurn && now >= afterTurn && now >= cacheUntil) {
+      afterTurn = 0;
+      next = 0;
+    }
+    if (now >= next) task.spawn(refresh);
   }
 
   function timing(now) {
@@ -173,7 +183,9 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.FocusChanged.Connect(resume),
     composer.FocusChanged.Connect(resume),
     server.Connected.Connect(resume),
-    server.OnEvent("session.idle").Connect(() => { next = system.Now() + 1500; }),
+    server.OnEvent("session.idle").Connect(() => {
+      if (!closed && active()) afterTurn = system.Now() + 1500;
+    }),
   ];
   const timer = setInterval(tick, 2000);
   task.defer(tick);

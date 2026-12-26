@@ -95,6 +95,57 @@ def test_bound_body(api, monkeypatch):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+def test_output_format_is_checked_before_generation(api, monkeypatch, stream, responses):
+    calls = []
+
+    async def output(*args):
+        calls.append(True)
+        yield json.dumps({"type": "result", "subtype": "success", "result": "plain reply"})
+
+    monkeypatch.setattr(cli, "lines", output)
+    schema = {"name": "private_schema",
+              "schema": {"type": "object", "properties": {}, "additionalProperties": False}}
+    if responses:
+        path, param = "/v1/responses", "text.format"
+        body = {"model": "sonnet", "input": "test", "stream": stream}
+    else:
+        path, param = CHAT, "response_format"
+        body = BODY | {"stream": stream}
+    formats = [{"type": "json_object"}, {"type": "text", "strict": True}, [], "text"]
+    for strict in (True, False):
+        spec = schema | {"strict": strict}
+        formats.append({"type": "json_schema", **(spec if responses else {"json_schema": spec})})
+    for fmt in formats:
+        config = {"text": {"format": fmt}} if responses else {"response_format": fmt}
+        r = api.post(path, json=body | config)
+        assert not calls
+        assert r.status_code == 400 and "private_schema" not in r.text
+        error = r.json()["error"]
+        assert error["param"] == param and error["code"] == "unsupported_parameter"
+    if responses:
+        r = api.post(path, json=body | {"text": []})
+        assert not calls and r.status_code == 400 and r.json()["error"]["param"] == "text"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+def test_plain_text_format_still_works(api, monkeypatch, stream, responses):
+    async def output(*args):
+        yield json.dumps({"type": "result", "subtype": "success", "result": "plain reply"})
+
+    monkeypatch.setattr(cli, "lines", output)
+    for fmt in (None, {"type": "text"}):
+        if responses:
+            path = "/v1/responses"
+            body = {"model": "sonnet", "input": "test", "text": {"format": fmt, "verbosity": "low"}}
+        else:
+            path, body = CHAT, BODY | {"response_format": fmt}
+        r = api.post(path, json=body | {"stream": stream})
+        assert r.status_code == 200 and "plain reply" in r.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("strict,parallel,param", [
     (True, True, "tools[0].function.strict"),
     (False, False, "parallel_tool_calls"),

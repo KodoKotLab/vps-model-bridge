@@ -16,7 +16,7 @@ const read = name => readFileSync(path.join(root, name), "utf8");
 
 async function load(name, { url = base, fetch, key, execFile } = {}) {
   const context = vm.createContext({
-    URL, AbortSignal, fetch,
+    URL, AbortSignal, TextDecoder, fetch,
     Date: { now: () => now * 1000 },
     process: { platform: "win32", env: { SystemRoot: "X:\\Windows", CLAUDE_VPS_API_KEY: key } },
   });
@@ -77,6 +77,34 @@ async function usage(options) {
   return fn;
 }
 
+test("both registry fallbacks accept literal strings without expanding variable references", async () => {
+  for (const [type, value, valid] of [
+    ["REG_SZ", fixture, true], ["REG_EXPAND_SZ", fixture, true],
+    ["REG_EXPAND_SZ", "%OTHER_VARIABLE%", false], ["REG_EXPAND_SZ", fixture + "%FOO%", false],
+    ["REG_DWORD", "123", false], ["REG_SZ", "two words", false],
+  ]) {
+    let hook, calls = 0;
+    const options = {
+      execFile(file, args, opts, done) {
+        done(null, "HKEY_CURRENT_USER\\Environment\r\n    CLAUDE_VPS_API_KEY    " + type + "    " + value + "\r\n");
+      },
+      async fetch(url, opts) {
+        calls++;
+        assert.equal(opts.headers.Authorization, "Bearer " + fixture);
+        return Response.json({ five_hour: { used_percentage: 1 } });
+      },
+    };
+    const auth = await load("claude-vps-windows.js", options);
+    await auth.setup({ session: { hook: async (_, fn) => { hook = fn; } } });
+    const request = { url: base + "/chat/completions", method: "POST", headers: new Headers() };
+    await hook({ model: { providerID: "claude-vps" }, request });
+    assert.equal(request.headers.get("authorization"), valid ? "Bearer " + fixture : null);
+    const readUsage = await usage(options);
+    assert.equal((await readUsage()).state, valid ? "ok" : "missing");
+    assert.equal(calls, valid ? 1 : 0);
+  }
+});
+
 test("unconfigured templates do not access a key or the network", async () => {
   let calls = 0;
   const options = { url: sample, key: fixture, fetch: () => calls++, execFile: () => calls++ };
@@ -122,20 +150,55 @@ test("expired, malformed and inaccessible windows do not become 100% remaining",
   }
 });
 
-test("only the local Claude composer displays the counters, details and stale state", async () => {
-  let active = true, local = true, slot, popup, queued, tick, time = now, requests = 0;
+test("usage accepts exactly 64 KiB and stops oversized streams regardless of Content-Length", async () => {
+  const json = Buffer.from(JSON.stringify({ five_hour: { used_percentage: 1 }, note: "Пример" }));
+  const full = Buffer.concat([json, Buffer.alloc(65536 - json.length, 32)]);
+  const split = full.indexOf("П") + 1; // Split a multibyte character.
+  const exact = await usage({ key: fixture, fetch: () => new Response(new ReadableStream({
+    start(c) { c.enqueue(full.subarray(0, split)); c.enqueue(full.subarray(split)); c.close(); },
+  })) });
+  assert.equal((await exact()).five, 99);
+  for (const size of [undefined, "100", "65537"]) {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(c) { c.enqueue(full); c.enqueue(Buffer.from(" ")); },
+      pull(c) { c.close(); }, // A reader that ignores the limit will reach EOF.
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const headers = size ? { "content-length": size } : {};
+    const fn = await usage({ key: fixture, fetch: () => new Response(stream, { headers }) });
+    assert.equal((await fn()).state, "invalid");
+    assert.equal(cancelled, true);
+  }
+});
+
+test("usage rejects an empty body, malformed JSON and invalid UTF-8", async () => {
+  for (const body of [null, "{", Buffer.from([0xff])]) {
+    const fn = await usage({ key: fixture, fetch: () => new Response(body) });
+    assert.equal((await fn()).state, "invalid");
+  }
+});
+
+function mountWindow(firstRequest) {
+  const state = { active: true, local: true, time: now, requests: 0 };
+  let slot, popup, queued, tick;
   const listeners = [];
   const signal = { Connect(fn) { listeners.push(fn); return { Disconnect() {} }; } };
   const services = {
-    Composer: { Model: () => ({ providerId: active ? "claude-vps" : "other" }),
+    Composer: { Model: () => ({ providerId: state.active ? "claude-vps" : "other" }),
                 Directory: () => "project", FocusChanged: signal },
-    System: { Now: () => time * 1000 },
-    Server: { IsLocal: () => local, Connected: signal, OnEvent: () => signal,
+    System: { Now: () => state.time * 1000 },
+    Server: { IsLocal: () => state.local, Connected: signal,
+      OnEvent(name) {
+        assert.equal(name, "session.idle");
+        return { Connect(fn) { state.idle = fn; return { Disconnect() {} }; } };
+      },
       async RpcAsync(id, method, _, opts) {
-        requests++;
+        state.requests++;
         assert.equal(id, "claude-vps-limits");
         assert.equal(method, "usage");
         assert.equal(opts.server, "local");
+        if (state.requests === 1 && firstRequest) await firstRequest;
         return {ok: true, json: {output: {state: "ok", five: 81, fiveReset: now + 30, week: 0, updated: now}}};
       } },
     Popover: { Toggle() {} },
@@ -150,28 +213,60 @@ test("only the local Claude composer displays the counters, details and stale st
   vm.runInNewContext(read("claude-vps-limits/init.js"), sandbox);
   const cleanup = sandbox.module.exports({
     GetService: name => services[name], FocusChanged: signal,
-    CreateSignal: () => ({ Fire() {}, Version: () => time }),
+    CreateSignal: () => ({ Fire() {}, Version: () => state.time }),
     AddSlot(s) { slot = s; }, AddPopover(p) { popup = p; },
   });
   const view = { Handler: f => f, Memo: (_, __, f) => f() };
   const render = () => slot.render(view, {});
-  await queued;
+  return { state, slot, popup, view, render, tick, cleanup, focus: listeners[0], done: () => queued };
+}
+
+test("only the local Claude composer displays the counters, details and stale state", async () => {
+  const { state, slot, popup, view, render, tick, cleanup, focus, done } = mountWindow();
+  await done();
   assert.equal(slot.at, "composer.toolbar");
   assert.match(render().props.label, /81%.*0%/);
   assert.match(JSON.stringify(popup.render(view)), /МСК/);
-  active = false;
-  time += 960;
+  state.active = false;
+  state.time += 960;
   tick();
   assert.equal(render(), null);
-  active = true;
-  local = false;
+  state.active = true;
+  state.local = false;
   tick();
   assert.equal(render(), null);
-  assert.equal(requests, 1);
-  local = true;
-  listeners[0](true);
-  await queued;
-  assert.equal(requests, 2);
+  assert.equal(state.requests, 1);
+  state.local = true;
+  focus(true);
+  await done();
+  assert.equal(state.requests, 2);
   assert.match(render().props.label, /—.*0%.*Устаревшие/);
+  cleanup();
+});
+
+test("session.idle survives a pending RPC and waits for the five-second cache", async () => {
+  const first = Promise.withResolvers();
+  const { state, tick, done, cleanup } = mountWindow(first.promise);
+  state.time += 1;
+  state.idle();
+  state.time += 1;
+  first.resolve();
+  await done();
+  for (const elapsed of [4, 6, 8, 10]) {
+    state.time = now + elapsed;
+    tick();
+    await done();
+    assert.equal(state.requests, elapsed < 7 ? 1 : 2);
+  }
+  // A separate short turn may also finish while the previous sample is cached.
+  state.idle();
+  state.time += 2;
+  tick();
+  await done();
+  assert.equal(state.requests, 2);
+  state.time += 2;
+  tick();
+  await done();
+  assert.equal(state.requests, 3);
   cleanup();
 });

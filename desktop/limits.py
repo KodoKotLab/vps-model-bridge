@@ -129,17 +129,24 @@ class Watcher:
         self.database = self.stamp = self.marker = None
 
     def changed(self):
+        first_poll = self.marker is None
         try:
             if self.database is None or not self.database.exists():
-                self.database = max(PROFILE.glob("turn_metadata_*.sqlite"), key=lambda f: f.stat().st_mtime_ns)
+                # The file or its turns table may not exist yet. Only history readable
+                # at startup is a baseline; a first completed turn on a later poll counts.
+                self.marker = (0, None, None)
+                self.database = max(PROFILE.glob("turn_metadata_*.sqlite"),
+                                    key=lambda f: f.stat().st_mtime_ns, default=None)
                 self.stamp = None
+                if self.database is None:
+                    return False
             db = self.database
             wal = db.with_name(db.name + "-wal")
             stamp = (db.stat().st_mtime_ns, wal.stat().st_mtime_ns if wal.exists() else None)
             if stamp == self.stamp:
                 return False
             marker = completed_turns(db)
-            changed = self.marker is not None and marker != self.marker
+            changed = not first_poll and marker != self.marker
             self.marker, self.stamp = marker, stamp
             return changed
         except (OSError, sqlite3.Error, ValueError):

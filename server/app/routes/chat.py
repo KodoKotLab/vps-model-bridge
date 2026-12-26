@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app import cli
 from app.config import LEVELS
 from app.errors import HEADERS, OpenAIError
-from app.openai_models import ChatCompletionRequest
+from app.openai_models import ChatCompletionRequest, require_text_format
 
 router = APIRouter()
 BODY_LIMIT = 16 * 1024 * 1024
@@ -59,6 +59,7 @@ def parse(body, settings):
         raise OpenAIError("Model unavailable", code="model_not_found", param="model")
     if body.get("n", 1) != 1:
         raise OpenAIError("Only one response is supported", param="n")
+    require_text_format(body.get("response_format"), "response_format")
     try:
         req = ChatCompletionRequest.model_validate(body)
     except (ValidationError, RecursionError):

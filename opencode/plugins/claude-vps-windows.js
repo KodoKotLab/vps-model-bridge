@@ -6,6 +6,14 @@ import { win32 } from "node:path";
 const providerID = "claude-vps";
 const endpoint = "https://gateway.example.invalid/api/v1/chat/completions";
 
+function registryKey(output) {
+  const match = /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+(REG_SZ|REG_EXPAND_SZ)[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output);
+  if (!match) return;
+  // Only literal keys. Never resolve references to other environment variables.
+  if (match[1].toUpperCase() === "REG_EXPAND_SZ" && /%[^%]+%/.test(match[2])) return;
+  return match[2];
+}
+
 function readUserKey() {
   const root = process.env.SystemRoot || process.env.SYSTEMROOT;
   if (!root || !win32.isAbsolute(root)) return;
@@ -16,11 +24,7 @@ function readUserKey() {
       win32.join(system32, "reg.exe"),
       ["query", "HKCU\\Environment", "/v", "CLAUDE_VPS_API_KEY"],
       { cwd: system32, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 16384 },
-      (error, output) => {
-        if (error) return resolve();
-        const match = /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+REG_SZ[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output);
-        resolve(match?.[1]);
-      },
+      (error, output) => resolve(error ? undefined : registryKey(output)),
     );
   });
 }

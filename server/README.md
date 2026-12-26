@@ -96,6 +96,8 @@ python -I -B -m pytest -q server/tests
 
 Протоколы поддерживают текст и функции, историю передавайте целиком. В Chat Completions доступен один вариант ответа. Параметры генерации вроде `temperature` и `max_tokens` не транслируются в CLI. Размер тела ограничен 16 МиБ, время обработки — 600 секунд. Журнал Responses API хранит до 4096 записей о вызовах функций.
 
+Для обычного текста можно опустить формат, передать `null` или `{"type":"text"}`. Остальные форматы, включая `json_schema` с любым значением `strict` и `json_object`, дают HTTP 400 с кодом `unsupported_parameter` до запуска CLI и начала потока SSE. Поле `error.param` указывает на `response_format` в Chat Completions или `text.format` в Responses API. Параметр `strict=true` в определении функции проверяется отдельно.
+
 Поле `usage` в ответах генерации включает во входные токены также [запись и чтение кэша](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). Это количество токенов, оно не определяет цену запроса и остаток лимита. Для потокового Chat Completions передайте `stream_options.include_usage=true`, чтобы получить итоговые счётчики.
 
 Сразу после запуска `GET /v1/usage` может вернуть `null` для обоих окон. После события CLI ответ содержит `updated_at`, `five_hour` и `seven_day`. В каждом доступном окне есть `used_percentage` и `resets_at`. Время указано в секундах Unix. Периоды зависят от того, какие данные CLI отдаёт для вашего аккаунта.

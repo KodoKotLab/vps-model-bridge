@@ -3,6 +3,8 @@ import { execFile } from "node:child_process";
 import { win32 } from "node:path";
 
 const id = "claude-vps-limits";
+const maxUsageBytes = 65536;
+const cacheMs = 5000;
 const endpoint = "https://gateway.example.invalid/api/v1/usage";
 const percent = { type: "number", minimum: 0, maximum: 100 };
 const timestamp = { type: "integer", minimum: 1, maximum: 253402289000 };
@@ -20,6 +22,14 @@ const methods = {
   },
 };
 
+function registryKey(output) {
+  const match = /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+(REG_SZ|REG_EXPAND_SZ)[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output);
+  if (!match) return;
+  // Only literal keys. Never resolve references to other environment variables.
+  if (match[1].toUpperCase() === "REG_EXPAND_SZ" && /%[^%]+%/.test(match[2])) return;
+  return match[2];
+}
+
 function credential() {
   const key = process.env.CLAUDE_VPS_API_KEY?.trim();
   if (key) return key;
@@ -31,8 +41,7 @@ function credential() {
     execFile(win32.join(system32, "reg.exe"),
       ["query", "HKCU\\Environment", "/v", "CLAUDE_VPS_API_KEY"],
       { cwd: system32, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 16384 },
-      (err, output) => resolve(err ? undefined :
-        /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+REG_SZ[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output)?.[1]));
+      (err, output) => resolve(err ? undefined : registryKey(output)));
   });
 }
 
@@ -58,6 +67,38 @@ function normalize(data, now) {
   return out;
 }
 
+async function readUsage(res) {
+  if (!res.body) return { state: "invalid" };
+  if (Number(res.headers.get("content-length")) > maxUsageBytes) {
+    await res.body.cancel();
+    return { state: "invalid" };
+  }
+  // Bound the bytes delivered by fetch, including chunked and decompressed bodies.
+  const bytes = new Uint8Array(maxUsageBytes);
+  const reader = res.body.getReader();
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (length + value.byteLength > maxUsageBytes) {
+        await reader.cancel();
+        return { state: "invalid" };
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+    return normalize(JSON.parse(text), Date.now() / 1000);
+  } catch {
+    return { state: "invalid" };
+  }
+}
+
 async function download() {
   try {
     if (new URL(endpoint).hostname.endsWith(".invalid")) return { state: "invalid" };
@@ -68,10 +109,11 @@ async function download() {
       headers: { Accept: "application/json", Authorization: "Bearer " + key },
       signal: AbortSignal.timeout(8000),
     });
-    if (res.status === 401 || res.status === 403) return { state: "auth" };
-    if (!res.ok) return { state: "offline" };
-    if (Number(res.headers.get("content-length")) > 65536) return { state: "invalid" };
-    return normalize(await res.json(), Date.now() / 1000);
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { state: res.status === 401 || res.status === 403 ? "auth" : "offline" };
+    }
+    return await readUsage(res);
   } catch {
     return { state: "offline" };
   }
@@ -81,7 +123,7 @@ async function download() {
 let pending, last, at = 0;
 async function usage() {
   const elapsed = Date.now() - at;
-  if (last && elapsed >= 0 && elapsed < 5000) return last;
+  if (last && elapsed >= 0 && elapsed < cacheMs) return last;
   if (!pending) pending = download().then(result => {
     at = Date.now();
     last = result;
