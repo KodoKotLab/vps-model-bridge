@@ -169,6 +169,35 @@ def test_incomplete_turn_consumes_results_but_creates_no_calls(scenario, monkeyp
     assert client.post(URL, json=data | {"tools": [], "model": "opus"}).status_code == 200
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_oversized_batch_fails_before_issuing_calls_and_allows_retry(scenario, monkeypatch, stream):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    ledger.limit = 1
+    data = issue(finish=False)
+    original = ledger.calls.copy()
+
+    async def oversized(*args):
+        block = {"type": "tool_use", "name": cli.PREFIX + "echo", "input": {}}
+        yield json.dumps({"type": "assistant", "message": {"content": [block, block]}})
+        yield json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True})
+        yield 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "lines", oversized)
+        result = client.post(URL, json=data | {"stream": stream})
+    if stream:
+        assert result.status_code == 200 and result.text.endswith("\n\n")
+        events = [json.loads(row[6:]) for row in result.text.splitlines() if row.startswith("data: {")]
+        assert events[-1]["type"] == "response.failed"
+        assert [e["sequence_number"] for e in events] == list(range(len(events)))
+        assert "response.output_item.done" not in result.text and "response.completed" not in result.text
+    else:
+        assert result.status_code == 502 and result.json()["error"]["code"] == "invalid_tool_call"
+    assert ledger.calls == original and not ledger.claimed
+    assert client.post(URL, json=data).status_code == 200
+
+
 def test_cannot_mix_history_with_new_system_input(scenario):
     client, issue, sent = scenario
     data = deepcopy(issue())

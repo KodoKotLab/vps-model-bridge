@@ -74,6 +74,14 @@ class TestEvents(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(a['id'], b['id'])
         self.assertEqual((a['arguments'], b['arguments']), ('{}', '{"b":"1"}'))
 
+    async def test_split_unicode_pair_counts_as_one_call(self):
+        chunks = stream(chunk(tool_calls=[tool(0, r'{"cat":"\ud83d', id='a', name='run_b')]),
+                        chunk('tool_calls', tool_calls=[tool(0, r'\udc08"}')]), DONE)
+        result = [e async for e in events(chunks, 'sonnet', NAMES, max_calls=1)]
+        self.assertEqual(result[-1]['type'], 'response.completed')
+        item, = result[-1]['response']['output']
+        self.assertEqual(json.loads(item['arguments']), {'cat': '🐈'})
+
     async def test_non_stream_delayed_name(self):
         result = await collect(stream(chunk(tool_calls=[tool(0, '{', id='a')]),
                                       chunk('tool_calls', tool_calls=[tool(0, '}', name='run_b')]),
@@ -82,6 +90,7 @@ class TestEvents(unittest.IsolatedAsyncioTestCase):
 
     async def test_never_release_partially_valid_batch(self):
         for bad in [tool(1, '{', id='b', name='run_a'), tool(1, '{}', id='a', name='run_b'),
+                    tool(1, r'{"nested":["\ud800"]}', id='b', name='run_b'),
                     tool(1, '{"n":NaN}', id='b', name='run_b'), tool(1, '{}', id='b', name='secret')]:
             values = await self.read(chunk('tool_calls', tool_calls=[tool(0, '{}', id='a', name='run_a'),bad]), DONE)
             self.assertEqual(values[-1]['response']['error']['code'], 'invalid_tool_call')

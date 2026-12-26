@@ -12,6 +12,7 @@ from uuid import uuid4
 import anyio
 
 from app import quota
+from app.openai_models import serialize_arguments
 
 PREFIX = "mcp__client__"
 HISTORY = (
@@ -170,10 +171,13 @@ async def generate(settings, req):
                         full_text.append(block["text"])
                     if block["type"] == "tool_use":
                         name = names.get(block["name"])
-                        if not name or not isinstance(block.get("input"), dict):
+                        if not name:
                             raise UpstreamFailure("invalid_tool_call")
-                        pending.append(ToolCall("call_" + uuid4().hex, name,
-                                                json.dumps(block["input"], allow_nan=False)))
+                        try:
+                            arguments = serialize_arguments(block.get("input"))
+                        except (ValueError, RecursionError):
+                            raise UpstreamFailure("invalid_tool_call") from None
+                        pending.append(ToolCall("call_" + uuid4().hex, name, arguments))
             if kind == "result":
                 result = event
     if not result:

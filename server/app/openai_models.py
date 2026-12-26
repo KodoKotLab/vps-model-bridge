@@ -47,6 +47,15 @@ class Tool(BaseModel):
     function: Definition
 
 
+def serialize_arguments(value):
+    """Validate nested keys and values before an ASCII escape can hide a lone surrogate."""
+    if not isinstance(value, dict):
+        raise ValueError("Expected object arguments")
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    text.encode("utf-8")
+    return text
+
+
 class Invocation(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     arguments: str
@@ -54,10 +63,7 @@ class Invocation(BaseModel):
     @field_validator("arguments")
     @classmethod
     def object_args(cls, value):
-        args = json.loads(value)
-        if not isinstance(args, dict):
-            raise ValueError("Expected object arguments")
-        json.dumps(args, allow_nan=False)
+        serialize_arguments(json.loads(value))
         return value
 
 

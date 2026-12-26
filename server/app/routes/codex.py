@@ -92,7 +92,7 @@ async def relay(source, req, names, ledger, transaction):
 
     try:
         async with aclosing(events(source, req.model, names, issued=ledger.calls,
-                                   before_done=commit)) as stream:
+                                   before_done=commit, max_calls=ledger.limit)) as stream:
             async for event in stream:
                 yield event
     finally:

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from itertools import count
 from uuid import uuid4
 
+from app.openai_models import serialize_arguments
+
 Source = AsyncIterable[str | bytes]
 Names = dict[str, tuple[str | None, str]]
 
@@ -33,6 +35,8 @@ def _failure(error):
             value = error.get(key)
             if value in ('rate_limit_exceeded', 'rate_limit_error', 429, '429'):
                 return 'rate_limit_exceeded'
+            if value == 'invalid_tool_call':
+                return 'invalid_tool_call'
             if value in ('timeout', 'timeout_error', 'upstream_timeout', 504, '504'):
                 return 'timeout'
             if value in ('content_filter', 'content_policy_violation'):
@@ -125,14 +129,15 @@ class _Call:
 
     def validate(self):
         try:
-            value = json.loads(''.join(self.args), parse_constant=_invalid_constant)
+            serialize_arguments(json.loads(''.join(self.args), parse_constant=_invalid_constant))
         except (ValueError, RecursionError):
             raise _Failure('invalid_tool_call') from None
-        if self.index is None or not isinstance(value, dict):
+        if self.index is None:
             raise _Failure('invalid_tool_call')
 
 
-async def events(source: Source, model: str, names: Names, *, issued=(), before_done=None) -> AsyncIterator[dict]:
+async def events(source: Source, model: str, names: Names, *, issued=(),
+                 before_done=None, max_calls: int | None = None) -> AsyncIterator[dict]:
     """Emit immutable snapshots. Never release an executable done item on failure."""
     seq = count()
     base = dict(id='resp_' + uuid4().hex, object='response', created_at=int(time.time()), model=model)
@@ -184,6 +189,10 @@ async def events(source: Source, model: str, names: Names, *, issued=(), before_
                 for fragment in delta.get('tool_calls') or []:
                     idx = fragment.get('index')
                     if type(idx) is not int or idx < 0:
+                        raise _Failure('invalid_tool_call')
+                    # Count distinct calls, not argument fragments. Reject an oversized
+                    # batch before the ledger commit or any executable done event.
+                    if max_calls is not None and idx not in calls and len(calls) >= max_calls:
                         raise _Failure('invalid_tool_call')
                     call = calls.setdefault(idx, _Call())
                     for part in call.update(fragment, names, items):

@@ -414,6 +414,16 @@ def test_no_credentials_or_prompts_in_argv(settings, monkeypatch, tmp_path):
     assert args[args.index("--permission-mode") + 1] == "default"
 
 
+def test_invalid_nested_arguments_in_chat_history(api, monkeypatch):
+    monkeypatch.setattr(cli, "lines", lambda *_: pytest.fail("unexpected CLI"))
+    call = {"id": "a", "function": {"name": "echo", "arguments": r'{"text":"\ud800"}'}}
+    history = BODY["messages"] + [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "a", "content": "result"},
+    ]
+    assert api.post(CHAT, json=BODY | {"messages": history}).status_code == 400
+
+
 def test_tool_results_are_quoted_as_untrusted_data():
     req = ChatCompletionRequest.model_validate(BODY | {"messages": [
         {"role": "system", "content": "trusted instruction"}, BODY["messages"][0],
@@ -641,6 +651,53 @@ def test_invalid_cli_unicode_fails_cleanly(api, monkeypatch, stream, responses, 
     else:
         assert events[-1]["error"]["code"] == "server_error"
         assert response.text.endswith("data: [DONE]\n\n") and response.text.count("[DONE]") == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+@pytest.mark.parametrize("args", [{"nested": ["\ud800"]}, {"\udc00": True}, {"name": "Кот 🐈"}],
+                         ids=["bad-value", "bad-key", "valid"])
+def test_tool_argument_unicode(api, monkeypatch, responses, stream, args):
+    async def frames(*unused):
+        blocks = [{"type": "tool_use", "name": cli.PREFIX + "echo", "input": value}
+                  for value in ({"ok": True}, args)]
+        yield json.dumps({"type": "assistant", "message": {"content": blocks}})
+        yield json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True})
+        yield 1
+
+    monkeypatch.setattr(cli, "lines", frames)
+    tool = {"name": "echo"}
+    if responses:
+        path = "/v1/responses"
+        body = {"input": "ask", "model": "sonnet", "tools": [{"type": "function", **tool}]}
+    else:
+        path = CHAT
+        body = BODY | {"tools": [{"type": "function", "function": tool}]}
+    response = api.post(path, json=body | {"stream": stream})
+    if "name" in args:
+        assert response.status_code == 200
+        if stream:
+            rows = [json.loads(row[6:]) for row in response.text.splitlines() if row.startswith("data: {")]
+            if responses:
+                calls = rows[-1]["response"]["output"]
+            else:
+                calls = [call["function"] for row in rows
+                         for call in row["choices"][0]["delta"].get("tool_calls", [])]
+        else:
+            data = response.json()
+            calls = data["output"] if responses else [
+                call["function"] for call in data["choices"][0]["message"]["tool_calls"]]
+        assert [json.loads(c["arguments"]) for c in calls] == [{"ok": True}, args]
+        return
+
+    assert not api.app.state.codex_calls.calls and not api.app.state.codex_calls.claimed
+    assert '"tool_calls"' not in response.text and "response.output_item.done" not in response.text
+    if not stream:
+        assert response.status_code == 502 and response.json()["error"]["code"] == "invalid_tool_call"
+    elif responses:
+        assert "response.failed" in response.text and "response.completed" not in response.text
+    else:
+        assert '"error"' in response.text and response.text.endswith("data: [DONE]\n\n")
 
 
 @pytest.mark.parametrize("frames", [
