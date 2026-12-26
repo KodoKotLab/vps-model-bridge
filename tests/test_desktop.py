@@ -106,6 +106,55 @@ class QuotaTests(unittest.TestCase):
         import limits
         cls.meter = limits
 
+    def test_replacement_at_same_path_with_identical_markers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
+            path = Path(tmp) / "turn_metadata_1.sqlite"
+            replacement = Path(tmp) / "new.sqlite"
+            for db in (path, replacement):
+                with closing(sqlite3.connect(db)) as conn:
+                    conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, final_agent_ordinal INTEGER)")
+                    conn.execute("INSERT INTO turns VALUES (1, 1)")
+                    conn.commit()
+            watcher = self.meter.Watcher()
+            self.assertFalse(watcher.changed())
+            stamp = path.stat().st_mtime_ns
+            os.utime(replacement, ns=(stamp, stamp))
+            self.assertNotEqual(path.stat().st_ino, replacement.stat().st_ino)
+            self.assertEqual(self.meter.completed_turns(path), self.meter.completed_turns(replacement))
+            replacement.replace(path)
+            self.assertTrue(watcher.changed())
+            self.assertFalse(watcher.changed())
+
+    def test_locked_history_is_baselined_once_after_unlock(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
+            db = Path(tmp) / "turn_metadata_1.sqlite"
+            watcher = self.meter.Watcher()
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, final_agent_ordinal INTEGER)")
+                conn.execute("INSERT INTO turns VALUES (1, 1)")
+                conn.commit()
+                conn.execute("BEGIN EXCLUSIVE")
+                self.assertFalse(watcher.changed())
+                conn.rollback()
+                self.assertFalse(watcher.changed())
+                conn.execute("INSERT INTO turns VALUES (2, 1)")
+                conn.commit()
+            stamp = db.stat().st_mtime + 2
+            os.utime(db, (stamp, stamp))
+            self.assertTrue(watcher.changed())
+            self.assertFalse(watcher.changed())
+
+    def test_invalid_times_do_not_break_meter(self):
+        self.assertEqual(self.meter.now_msk(1800000000), "15.01.2027 11:00:00")
+        for value in (None, 0, -1, True, 253402289001, 10**40):
+            self.assertEqual(self.meter.now_msk(value), self.meter.DASH)
+        # Some Windows runtimes reject a timestamp inside the wire protocol range.
+        with patch.object(self.meter.dt, "datetime") as clock:
+            for error in (OSError, ValueError, OverflowError):
+                clock.fromtimestamp.side_effect = error
+                self.assertEqual(self.meter.now_msk(253402289000), self.meter.DASH)
+                self.assertIsNone(self.meter.valid_ts(253402289000))
+
     def test_first_turn_in_new_database_and_existing_history(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
             watcher = self.meter.Watcher()

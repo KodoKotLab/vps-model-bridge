@@ -43,14 +43,23 @@ LIGHT = dict(bg="#ffffff", hover="#f4f5f6", edge="#dbdcdd", panel="#ffffff",
              green="#087947", yellow="#9e6400", red="#bf3232", gray="#727781")
 
 
+def moscow_time(value):
+    if type(value) is not int or not 0 < value <= 253402289000:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(value, MSK)
+    except (OSError, OverflowError, ValueError):
+        # Windows can reject dates within the protocol's numeric range.
+        return None
+
+
 def now_msk(unix, full=True):
-    if not unix:
-        return DASH
-    return dt.datetime.fromtimestamp(unix, MSK).strftime("%d.%m.%Y %H:%M:%S" if full else "%d.%m %H:%M")
+    stamp = moscow_time(unix)
+    return stamp.strftime("%d.%m.%Y %H:%M:%S" if full else "%d.%m %H:%M") if stamp else DASH
 
 
 def valid_ts(value):
-    return value if type(value) is int and 0 < value <= 253402289000 else None
+    return value if moscow_time(value) is not None else None
 
 
 def normalize(data):
@@ -139,21 +148,34 @@ class Watcher:
             del self.observed[removed]
         changed = False
         for db in files:
-            previous, marker = self.observed.get(db, (None, (0, None, None)))
+            previous, marker = self.observed.get(db, (None, None))
             try:
                 wal = db.with_name(db.name + "-wal")
                 info = db.stat()
                 log = wal.stat() if wal.exists() else None
-                stamp = (info.st_mtime_ns, info.st_size, (log.st_mtime_ns, log.st_size) if log else None)
-                if stamp == previous:
-                    continue
+            except OSError:
+                continue
+            identity = (info.st_dev, info.st_ino)
+            stamp = (identity, info.st_mtime_ns, info.st_size, (log.st_mtime_ns, log.st_size) if log else None)
+            if stamp == previous and marker is not None:
+                continue
+            try:
                 current = completed_turns(db)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if not self.started and code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    # Retry a locked startup database even if its timestamp stays unchanged.
+                    # A missing table is different: its first completed turn still counts.
+                    self.observed[db] = stamp, None
+                continue
             except (OSError, sqlite3.Error, ValueError):
-                continue  # The file or its turns table may still be under construction.
+                continue
             self.observed[db] = stamp, current
-            if self.started and current[0] and current != marker:
+            if not self.started or not current[0] or (marker is None and stamp == previous):
+                continue
+            if previous is None or previous[0] != identity or current != marker:
                 changed = True
-        self.started = True  # Only history readable on the first poll is a baseline.
+        self.started = True
         return changed
 
 

@@ -96,11 +96,22 @@ def envelope(req, stream):
 
 
 async def output(settings, req):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.timeout
     try:
-        async with asyncio.timeout(settings.timeout):
-            async with aclosing(cli.generate(settings, req)) as source:
-                async for part in source:
-                    yield part
+        async with aclosing(cli.generate(settings, req)) as source:
+            while True:
+                # The same task also writes SSE to the client. Never cancel it
+                # while suspended at yield. Keep one deadline across all reads.
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline):
+                    part = await anext(source, None)
+                if part is None:
+                    return
+                yield part
+                if isinstance(part, cli.End):
+                    return
     except TimeoutError:
         raise OpenAIError("CLI timed out", code="timeout", status_code=504) from None
     except cli.UpstreamFailure as error:

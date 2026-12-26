@@ -8,6 +8,7 @@ const cacheMs = 5000;
 const endpoint = "https://gateway.example.invalid/api/v1/usage";
 const percent = { type: "number", minimum: 0, maximum: 100 };
 const timestamp = { type: "integer", minimum: 1, maximum: 253402289000 };
+const milliseconds = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const methods = {
   usage: {
     input: { type: "object", additionalProperties: false },
@@ -15,6 +16,7 @@ const methods = {
       type: "object", required: ["state"], additionalProperties: false,
       properties: {
         state: { type: "string", enum: ["ok", "missing", "auth", "offline", "invalid"] },
+        startedAtMs: milliseconds, cacheUntilMs: milliseconds,
         updated: timestamp, five: percent, week: percent,
         fiveReset: timestamp, weekReset: timestamp,
       },
@@ -120,16 +122,18 @@ async function download() {
 }
 
 // Reuse the same request for multiple windows without storing usage on disk.
-let pending, last, at = 0;
+let pending, last;
 async function usage() {
-  const elapsed = Date.now() - at;
-  if (last && elapsed >= 0 && elapsed < cacheMs) return last;
-  if (!pending) pending = download().then(result => {
-    at = Date.now();
-    last = result;
-    pending = undefined;
-    return result;
-  });
+  const now = Date.now();
+  if (last && now >= last.cacheUntilMs - cacheMs && now < last.cacheUntilMs) return last;
+  if (!pending) {
+    // A window can join another window's request. Keep the original start time
+    // even on cache hits, independently of Claude's older updated_at value.
+    pending = download().then(result => {
+      last = { ...result, startedAtMs: now, cacheUntilMs: Date.now() + cacheMs };
+      return last;
+    }).finally(() => { pending = undefined; });
+  }
   return pending;
 }
 export default {

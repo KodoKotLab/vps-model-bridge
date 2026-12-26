@@ -323,6 +323,96 @@ def test_timeout(settings, api, monkeypatch):
     assert api.post(CHAT, json=BODY).status_code == 504
 
 
+@pytest.mark.parametrize("version", ["2.3", "2.4"])
+@pytest.mark.parametrize("path", [CHAT, "/v1/responses"])
+@pytest.mark.parametrize("stall", ["cli", "send"])
+def test_sse_deadline_closes_stream_after_slow_send(settings, monkeypatch, version, path, stall):
+    settings.timeout = 0.08
+    app = create_app(settings)
+    closed, messages = [], []
+
+    async def lines(*args):
+        try:
+            yield json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "first"}}})
+            if stall == "cli":
+                await asyncio.sleep(1)
+            yield json.dumps({"type": "result", "subtype": "success", "result": "first tail"})
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(cli, "lines", lines)
+    body = BODY if path == CHAT else {"model": "sonnet", "input": "hello"}
+    scope = {"type": "http", "asgi": {"spec_version": version}, "method": "POST", "path": path,
+             "query_string": b"", "headers": [(b"authorization", b"Bearer " + settings.api_key.encode())]}
+    request = {"type": "http.request", "body": json.dumps(body | {"stream": True}).encode()}
+
+    async def receive():
+        nonlocal request
+        if request is None:
+            await asyncio.Event().wait()
+        item, request = request, None
+        return item
+
+    async def send(message):
+        if stall == "send" and b"first" in message.get("body", b""):
+            await asyncio.sleep(settings.timeout * 2)
+        messages.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    data = b"".join(m.get("body", b"") for m in messages)
+    assert closed == [True] and messages[-1]["type"] == "http.response.body"
+    assert not messages[-1].get("more_body", False)
+    assert b"first" in data and b"tail" not in data and b'"timeout"' in data
+    if path == CHAT:
+        assert data.endswith(b"data: [DONE]\n\n")
+    else:
+        assert b"response.failed" in data and b"response.completed" not in data
+
+
+def test_finished_cli_does_not_time_out_during_final_send(settings, monkeypatch):
+    settings.timeout = 0.05
+
+    async def result(*args):
+        yield cli.End("stop", {})
+
+    monkeypatch.setattr(cli, "generate", result)
+
+    async def read():
+        frames = []
+        async for part in chat.stream(settings, ChatCompletionRequest.model_validate(BODY)):
+            frames.append(part)
+            if '"stop"' in part:
+                await asyncio.sleep(settings.timeout * 2)
+        return "".join(frames)
+
+    stream = asyncio.run(read())
+    assert "timeout" not in stream and stream.endswith("data: [DONE]\n\n")
+
+
+def test_cancel_waiting_for_cli_propagates(settings, monkeypatch):
+    async def read():
+        waiting = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def generating(*args):
+            try:
+                waiting.set()
+                await asyncio.Event().wait()
+                yield "unreachable"
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(cli, "generate", generating)
+        task = asyncio.create_task(anext(chat.output(settings, None)))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+
+    asyncio.run(read())
+
+
 def test_stream_disconnected_before_start():
     closed = []
 
@@ -371,6 +461,14 @@ def test_rate_snapshot_survives_unrelated_events(api, monkeypatch):
     usage = api.get("/v1/usage").json()
     assert usage["five_hour"]["used_percentage"] == 25
     assert usage["seven_day"]["used_percentage"] == 43.75
+
+
+def test_out_of_range_reset_does_not_replace_valid_reading(monkeypatch):
+    monkeypatch.setattr(quota, "_last", {})
+    for reset in (253402289000, 253402289001, 10**40):
+        quota.record(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+            "five_hour": {"utilization": .4, "resetsAt": reset}}}}))
+        assert quota.snapshot()["five_hour"]["resets_at"] == 253402289000
 
 
 def test_empty_quota_events_do_not_clear_or_refresh_measurement(monkeypatch):

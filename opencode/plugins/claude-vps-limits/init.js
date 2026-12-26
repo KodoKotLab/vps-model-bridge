@@ -35,7 +35,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let busy = false;
   let closed = false;
   let next = 0;
-  let afterTurn = 0;
+  let turnAt = null;
   let cacheUntil = 0;
   let previous = "";
   let lastMinute = -1;
@@ -50,13 +50,14 @@ module.exports = plugin.defineWindow((ctx) => {
     if (busy || closed || !active()) return;
     busy = true;
     lastCheck = system.Now();
+    let result;
     changed.Fire();
     try {
       const dir = composer.Directory();
       const options = { server: "local", timeout: 14 };
       if (dir) options.directory = dir;
       const response = await server.RpcAsync("claude-vps-limits", "usage", {}, options);
-      let result = response.ok && response.json;
+      result = response.ok && response.json;
       if (result && result.output) result = result.output;
       status = result && result.state ? result.state : "service";
       if (status === "ok") snapshot = result;
@@ -65,7 +66,10 @@ module.exports = plugin.defineWindow((ctx) => {
     } finally {
       busy = false;
       const now = system.Now();
-      cacheUntil = now + 5000; // The service caches a completed RPC for five seconds.
+      // Older local services have no cache metadata. Use the window's own times then.
+      const start = result && typeof result.startedAtMs === "number" ? result.startedAtMs : lastCheck;
+      cacheUntil = result && typeof result.cacheUntilMs === "number" ? result.cacheUntilMs : now + 5000;
+      if (turnAt !== null && start > turnAt) turnAt = null;
       next = now + (status === "ok" ? 60000 : status === "service" ? 8000 : 30000);
       if (!closed) changed.Fire();
     }
@@ -79,10 +83,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (previous !== dir) { previous = dir; next = cacheUntil; changed.Fire(); }
     const minute = Math.floor(now / 60000);
     if (minute !== lastMinute) { lastMinute = minute; changed.Fire(); }
-    // Pause while inactive. Only consume an idle event on a fresh read, never a cache hit.
-    const due = afterTurn ? Math.max(afterTurn, cacheUntil) : next;
+    // A periodic refresh can also satisfy an idle event. A cache hit predating
+    // that event must leave it pending until this service can fetch again.
+    const due = turnAt === null ? next : Math.max(cacheUntil, Math.min(next, turnAt + 1500));
     if (busy || now < due) return;
-    afterTurn = 0;
     task.spawn(refresh);
   }
 
@@ -182,7 +186,9 @@ module.exports = plugin.defineWindow((ctx) => {
     composer.FocusChanged.Connect(resume),
     server.Connected.Connect(resume),
     server.OnEvent("session.idle").Connect(() => {
-      if (!closed && !afterTurn && active()) afterTurn = system.Now() + 1500;
+      // A turn can finish between two ticks while the user is switching providers.
+      // Only record the event here. Both tick and refresh require an active local model.
+      if (!closed && server.IsLocal()) turnAt = system.Now();
     }),
   ];
   const timer = setInterval(tick, 2000);

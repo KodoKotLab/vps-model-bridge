@@ -14,10 +14,10 @@ const fixture = randomUUID();
 const now = 1800000000;
 const read = name => readFileSync(path.join(root, name), "utf8");
 
-async function load(name, { url = base, fetch, key, execFile } = {}) {
+async function load(name, { url = base, fetch, key, execFile, clock = () => now * 1000 } = {}) {
   const context = vm.createContext({
     URL, AbortSignal, TextDecoder, fetch,
-    Date: { now: () => now * 1000 },
+    Date: { now: clock },
     process: { platform: "win32", env: { SystemRoot: "X:\\Windows", CLAUDE_VPS_API_KEY: key } },
   });
   const mod = new vm.SourceTextModule(read(name).replace(sample, url), { context });
@@ -132,7 +132,8 @@ test("usage coalesces requests, filters extra fields and preserves real zero", a
     },
   });
   const [a, b] = await Promise.all([fn(), fn()]);
-  assert.deepEqual({ ...a }, { state: "ok", updated: now, five: 87.5, fiveReset: now + 60, week: 0 });
+  assert.deepEqual({ ...a }, { state: "ok", updated: now, five: 87.5, fiveReset: now + 60, week: 0,
+    startedAtMs: now * 1000, cacheUntilMs: now * 1000 + 5000 });
   assert.equal(a, b);
   assert.equal(await fn(), a);
   assert.equal(calls, 1);
@@ -142,11 +143,11 @@ test("expired, malformed and inaccessible windows do not become 100% remaining",
   for (const five_hour of [{ used_percentage: 1, resets_at: now }, { used_percentage: 110 },
                            { used_percentage: null }, { used_percentage: "0" }, null]) {
     const fn = await usage({ key: fixture, fetch: () => Response.json({ five_hour }) });
-    assert.deepEqual({ ...await fn() }, { state: "ok" });
+    assert.deepEqual({ ...await fn() }, { state: "ok", startedAtMs: now * 1000, cacheUntilMs: now * 1000 + 5000 });
   }
   for (const [status, state] of [[401, "auth"], [403, "auth"], [502, "offline"]]) {
     const fn = await usage({ key: fixture, fetch: () => new Response(fixture, { status }) });
-    assert.deepEqual({ ...await fn() }, { state });
+    assert.deepEqual({ ...await fn() }, { state, startedAtMs: now * 1000, cacheUntilMs: now * 1000 + 5000 });
   }
 });
 
@@ -179,8 +180,8 @@ test("usage rejects an empty body, malformed JSON and invalid UTF-8", async () =
   }
 });
 
-function mountWindow(firstRequest) {
-  const state = { active: true, local: true, time: now, requests: 0 };
+function mountWindow(firstRequest, readUsage, time = now) {
+  const state = { active: true, local: true, time, requests: 0 };
   let slot, popup, queued, tick;
   const listeners = [];
   const signal = { Connect(fn) { listeners.push(fn); return { Disconnect() {} }; } };
@@ -199,6 +200,7 @@ function mountWindow(firstRequest) {
         assert.equal(method, "usage");
         assert.equal(opts.server, "local");
         if (state.requests === 1 && firstRequest) await firstRequest;
+        if (readUsage) return { ok: true, json: { output: await readUsage() } };
         return {ok: true, json: {output: {state: "ok", five: 81, fiveReset: now + 30, week: 0, updated: now}}};
       } },
     Popover: { Toggle() {} },
@@ -292,6 +294,65 @@ test("switching away and back suspends the pending refresh until the cache expir
   state.time += 2;
   tick();
   await done();
+  assert.equal(state.requests, 2);
+  cleanup();
+});
+
+test("two windows refresh after a shared cache hit from before session.idle", async () => {
+  let time = now, used = 10, calls = 0;
+  const get = await usage({ key: fixture, clock: () => time * 1000, fetch: async () => {
+    calls++;
+    return Response.json({ updated_at: time, five_hour: { used_percentage: used } });
+  } });
+  const a = mountWindow(null, get, time);
+  await a.done();
+  time += 10;
+  const b = mountWindow(null, get, time);
+  await b.done();
+  assert.equal(calls, 2);
+  used = 30;
+  time++;
+  for (const w of [a, b]) {
+    w.state.time = time;
+    w.state.idle();
+  }
+  for (const offset of [12, 14, 16, 18, 20]) {
+    time = now + offset;
+    for (const w of [a, b]) {
+      w.state.time = time;
+      w.tick();
+    }
+    await Promise.all([a.done(), b.done()]);
+  }
+  assert.equal(calls, 3);
+  for (const w of [a, b]) {
+    assert.match(w.render().props.label, /70%/);
+    w.cleanup();
+  }
+});
+
+test("a local turn ending while another provider is selected is checked on return", async () => {
+  const { state, tick, done, cleanup, focus } = mountWindow();
+  await done();
+  state.time += 2;
+  tick();
+  state.active = false;
+  state.time += 0.5;
+  state.idle();
+  assert.equal(state.requests, 1);
+  state.time += 0.5;
+  state.active = true;
+  focus(true);
+  for (const offset of [4, 6, 8]) {
+    state.time = now + offset;
+    tick();
+    await done();
+  }
+  assert.equal(state.requests, 2);
+  state.active = false;
+  state.idle();
+  state.time += 20;
+  tick();
   assert.equal(state.requests, 2);
   cleanup();
 });

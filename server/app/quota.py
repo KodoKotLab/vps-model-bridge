@@ -4,6 +4,7 @@ import time
 
 _last = {}
 _windows = ('five_hour', 'seven_day')
+_MAX_RESET = 253402289000  # Shared timestamp ceiling with both desktop clients.
 
 
 def record(line):
@@ -20,7 +21,7 @@ def record(line):
                 continue
             used, reset = item.get('utilization'), item.get('resetsAt')
             if (type(used) in (float, int) and 0 <= used <= 1
-                    and (reset is None or (type(reset) is int and reset > now))):
+                    and (reset is None or (type(reset) is int and now < reset <= _MAX_RESET))):
                 result[key] = dict(used_percentage=round(used * 100, 2), resets_at=reset)
         if not result:
             return  # Keep the timestamp and allow the previous windows to expire.
