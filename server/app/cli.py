@@ -129,7 +129,8 @@ def usage_of(result):
 async def generate(settings, req):
     names = {PREFIX + t.function.name: t.function.name for t in req.tools or ()}
     pending, full_text = [], []
-    streamed = False
+    streamed = []
+    limit_error = False
     result = None
     status = 0
     async with aclosing(lines(settings, req)) as source:
@@ -149,9 +150,15 @@ async def generate(settings, req):
             if kind == "stream_event":
                 delta = event["event"].get("delta", {})
                 if delta.get("type") == "text_delta" and delta.get("text"):
-                    streamed = True
+                    if not isinstance(delta["text"], str):
+                        raise UpstreamFailure("server_error")
+                    streamed.append(delta["text"])
                     yield delta["text"]
             if kind == "assistant":
+                if event.get("error") == "max_output_tokens":
+                    # The CLI exhausted its retries. Its diagnostic is not model output.
+                    limit_error = True
+                    continue
                 if event.get("error"):
                     raise UpstreamFailure("rate_limit_exceeded" if event["error"] == "rate_limit" else "server_error")
                 for block in event["message"]["content"]:
@@ -167,21 +174,32 @@ async def generate(settings, req):
                 result = event
     if not result:
         raise UpstreamFailure("upstream_disconnected")
+    limited = limit_error or result.get("stop_reason") == "max_tokens"
     if status or result.get("is_error") or result.get("subtype") != "success":
         # A requested client tool consumes the single allowed CLI turn. The
         # official CLI exits 1 with error_max_turns instead of invoking it.
-        if not (status in (0, 1) and pending and result.get("subtype") == "error_max_turns"):
+        tool_turn = pending and result.get("subtype") == "error_max_turns"
+        # A token limit diagnostic can also end with exit 1 and subtype success.
+        limit_turn = limited and result.get("subtype") == "success"
+        if status not in (0, 1) or not (tool_turn or limit_turn):
             raise UpstreamFailure("server_error")
     usage = usage_of(result)
-    if not streamed:
-        text = "".join(full_text) or (result.get("result") if not pending else "")
-        if text:
-            yield text
-        elif not pending:
-            raise UpstreamFailure("upstream_disconnected")
-    if result.get("stop_reason") == "max_tokens":
+    # Some CLI streams omit trailing deltas. Only append a verified suffix:
+    # a conflicting prefix cannot safely be retracted from an SSE client.
+    prefix = "".join(streamed)
+    text = "".join(full_text)
+    if not (text or pending or limit_error or result.get("is_error")):
+        text = result.get("result")
+    if text:
+        if not isinstance(text, str) or not text.startswith(prefix):
+            raise UpstreamFailure("server_error")
+        if len(text) > len(prefix):
+            yield text[len(prefix):]
+    if limited:
         yield End("length", usage)
         return
+    if not (prefix or text or pending):
+        raise UpstreamFailure("upstream_disconnected")
     for call in pending:
         yield call
     yield End("tool_calls" if pending else "stop", usage)

@@ -22,6 +22,8 @@ def record(line):
             if (type(used) in (float, int) and 0 <= used <= 1
                     and (reset is None or (type(reset) is int and reset > now))):
                 result[key] = dict(used_percentage=round(used * 100, 2), resets_at=reset)
+        if not result:
+            return  # Keep the timestamp and allow the previous windows to expire.
         _last.clear()
         _last.update(result, updated_at=now)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):

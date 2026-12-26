@@ -132,6 +132,81 @@ def test_token_usage_includes_written_and_read_cache(api, monkeypatch, stream, r
     assert usage["total_tokens"] == 5130
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+@pytest.mark.parametrize("case", ["missing_tail", "result_only", "complete", "conflict", "limit"])
+def test_cli_final_text(api, monkeypatch, stream, responses, case):
+    async def frames(*args):
+        if case == "limit":
+            yield json.dumps({"type": "result", "subtype": "success", "stop_reason": "max_tokens", "result": ""})
+            return
+        prefix = {"conflict": "X", "complete": "АБ"}.get(case, "А")
+        for value in prefix:
+            yield json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": value}}})
+        if case != "result_only":
+            yield json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "АБ"}]}})
+        yield json.dumps({"type": "result", "subtype": "success", "result": "АБ"})
+
+    monkeypatch.setattr(cli, "lines", frames)
+    body = {"input": "hello", "model": "sonnet"} if responses else BODY
+    r = api.post("/v1/responses" if responses else CHAT, json=body | {"stream": stream})
+    if case == "conflict":
+        if not stream:
+            assert r.status_code == 502
+        elif responses:
+            assert "response.failed" in r.text and "response.completed" not in r.text
+        else:
+            assert '"error"' in r.text and '"finish_reason": "stop"' not in r.text
+        return
+    assert r.status_code == 200
+    expected = "" if case == "limit" else "АБ"
+    if stream:
+        rows = [json.loads(row[6:]) for row in r.text.splitlines() if row.startswith("data: {")]
+        if responses:
+            assert "".join(e["delta"] for e in rows if e["type"] == "response.output_text.delta") == expected
+            data = rows[-1]["response"]
+        else:
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in rows) == expected
+            data = rows[-1]
+    else:
+        data = r.json()
+    if responses:
+        if case == "limit":
+            assert data["status"] == "incomplete" and data["output"] == []
+            assert data["incomplete_details"]["reason"] == "max_output_tokens"
+        else:
+            assert data["status"] == "completed" and data["output"][0]["content"][0]["text"] == expected
+    else:
+        choice = data["choices"][0]
+        assert choice["finish_reason"] == ("length" if case == "limit" else "stop")
+        if not stream:
+            assert (choice["message"]["content"] or "") == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("partial", ["", "partial"])
+def test_native_cli_reaches_token_limit_after_retries(api, monkeypatch, stream, partial):
+    async def frames(*args):
+        if partial:
+            yield json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": partial}}})
+        yield json.dumps({"type": "assistant", "error": "max_output_tokens", "message": {
+            "content": [{"type": "text", "text": "cli diagnostic"}]}})
+        yield json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                          "stop_reason": "stop_sequence", "result": "cli diagnostic", "usage": {"output_tokens": 9}})
+        yield 1
+
+    monkeypatch.setattr(cli, "lines", frames)
+    r = api.post("/v1/responses", json={"input": "hello", "model": "sonnet", "stream": stream})
+    assert r.status_code == 200 and "cli diagnostic" not in r.text
+    if stream:
+        rows = [json.loads(row[6:]) for row in r.text.splitlines() if row.startswith("data: {")]
+        data = rows[-1]["response"]
+    else:
+        data = r.json()
+    assert data["status"] == "incomplete" and data["usage"]["output_tokens"] == 9
+    assert "".join(item["content"][0]["text"] for item in data["output"]) == partial
+
+
 def test_no_credentials_or_prompts_in_argv(settings, monkeypatch, tmp_path):
     for name in ("CLAUDE_VPS_API_KEY", "CCI_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"):
         monkeypatch.setenv(name, settings.api_key)
@@ -245,3 +320,26 @@ def test_rate_snapshot_survives_unrelated_events(api, monkeypatch):
     usage = api.get("/v1/usage").json()
     assert usage["five_hour"]["used_percentage"] == 25
     assert usage["seven_day"]["used_percentage"] == 43.75
+
+
+def test_empty_quota_events_do_not_clear_or_refresh_measurement(monkeypatch):
+    monkeypatch.setattr(quota, "_last", {})
+    now = int(time.time())
+    monkeypatch.setattr(quota.time, "time", lambda: now)
+
+    def report(windows):
+        quota.record(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}}))
+
+    report({})
+    assert quota.snapshot()["updated_at"] is None
+    report({"five_hour": {"utilization": .4, "resetsAt": now + 60}, "seven_day": {"utilization": .2}})
+    previous = quota.snapshot()
+    now += 20
+    for data in ({}, {"other": {}}, {"five_hour": {"utilization": -1}}, {"seven_day": {"utilization": True}}):
+        report(data)
+        assert quota.snapshot() == previous
+    now += 50
+    assert quota.snapshot()["five_hour"] is None
+    assert quota.snapshot()["seven_day"] == previous["seven_day"]
+    report({"five_hour": {"utilization": 0}})
+    assert quota.snapshot()["updated_at"] == now and quota.snapshot()["five_hour"]["used_percentage"] == 0
