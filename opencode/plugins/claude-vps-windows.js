@@ -7,11 +7,16 @@ const providerID = "claude-vps";
 const endpoint = "https://gateway.example.invalid/api/v1/chat/completions";
 
 function registryKey(output) {
-  const match = /^[ \t]*CLAUDE_VPS_API_KEY[ \t]+(REG_SZ|REG_EXPAND_SZ)[ \t]+([!-~]+)[ \t]*\r?$/im.exec(output);
-  if (!match || match[2].length < 32) return;
+  // reg.exe uses the same separator on either side of the type. Leave the value intact.
+  const rows = output.split(/\r?\n/).filter(Boolean);
+  if (rows.length === 2 && /^HKEY_CURRENT_USER\\Environment$/i.test(rows[0])) rows.shift();
+  if (rows.length !== 1) return;
+  const match = /^[ \t]*CLAUDE_VPS_API_KEY([ \t]+)(REG_SZ|REG_EXPAND_SZ)\1(.+)$/i.exec(rows[0]);
+  if (!match) return;
+  const [, , type, key] = match;
   // Only literal keys. Never resolve references to other environment variables.
-  if (match[1].toUpperCase() === "REG_EXPAND_SZ" && /%[^%]+%/.test(match[2])) return;
-  return match[2];
+  if (type.toUpperCase() === "REG_EXPAND_SZ" && /%[^%]+%/.test(key)) return;
+  return key;
 }
 
 function readUserKey() {
@@ -37,7 +42,8 @@ export default {
       if (model.providerID !== providerID || request.method !== "POST" || request.url !== endpoint) return;
       if (request.headers.has("authorization")) return;
       const key = await readUserKey();
-      if (key) request.headers.set("authorization", "Bearer " + key);
+      if (key && key.length >= 32 && !/[^!-~]/.test(key))
+        request.headers.set("authorization", "Bearer " + key);
     }, { providerID });
   },
 };

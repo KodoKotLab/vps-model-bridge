@@ -79,11 +79,12 @@ async function usage(options) {
 }
 
 test("both registry fallbacks accept literal strings without expanding variable references", async () => {
-  for (const [type, value, valid] of [
-    ["REG_SZ", fixture, true], ["REG_EXPAND_SZ", fixture, true],
-    ["REG_EXPAND_SZ", "%OTHER_VARIABLE%", false], ["REG_EXPAND_SZ", fixture + "%FOO%", false],
-    ["REG_DWORD", "123", false], ["REG_SZ", "two words", false],
+  for (const [type, value, state] of [
+    ["REG_SZ", fixture, "ok"], ["REG_EXPAND_SZ", fixture, "ok"],
+    ["REG_EXPAND_SZ", "%OTHER_VARIABLE%", "missing"], ["REG_EXPAND_SZ", fixture + "%FOO%", "missing"],
+    ["REG_DWORD", "123", "missing"], ["REG_SZ", "two words", "invalid_key"],
   ]) {
+    const valid = state === "ok";
     let hook, calls = 0;
     const options = {
       execFile(file, args, opts, done) {
@@ -101,8 +102,32 @@ test("both registry fallbacks accept literal strings without expanding variable 
     await hook({ model: { providerID: "claude-vps" }, request });
     assert.equal(request.headers.get("authorization"), valid ? "Bearer " + fixture : null);
     const readUsage = await usage(options);
-    assert.equal((await readUsage()).state, valid ? "ok" : "missing");
+    assert.equal((await readUsage()).state, state);
     assert.equal(calls, valid ? 1 : 0);
+  }
+});
+
+test("registry parsing preserves whitespace in the value and rejects extra lines", async () => {
+  for (const type of ["REG_SZ", "REG_EXPAND_SZ"]) {
+    for (const value of [" " + fixture, fixture + " ", "\t" + fixture, fixture + "\t",
+                         "bad value " + fixture, fixture + "\r\nmore"]) {
+      let hook, calls = 0;
+      const options = {
+        execFile(file, args, opts, done) {
+          done(null, "\r\nHKEY_CURRENT_USER\\Environment\r\n    CLAUDE_VPS_API_KEY    " +
+            type + "    " + value + "\r\n\r\n");
+        },
+        fetch() { calls++; return Response.json({}); },
+      };
+      const auth = await load("claude-vps-windows.js", options);
+      await auth.setup({ session: { hook: async (_, fn) => { hook = fn; } } });
+      const request = { url: base + "/chat/completions", method: "POST", headers: new Headers() };
+      await hook({ model: { providerID: "claude-vps" }, request });
+      assert.equal(request.headers.has("authorization"), false);
+      const readUsage = await usage(options);
+      assert.equal((await readUsage()).state, value.includes("\n") ? "missing" : "invalid_key");
+      assert.equal(calls, 0);
+    }
   }
 });
 

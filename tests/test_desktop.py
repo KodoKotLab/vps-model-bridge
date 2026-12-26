@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -58,6 +59,21 @@ class GatewayTests(unittest.TestCase):
             prompt.assert_not_called()
             alias.assert_not_called()
             environment.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows command wrapper")
+    def test_cmd_failure_does_not_wait_on_an_open_pipe(self):
+        # A missing interpreter takes the same error path as a rejected key.
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "VPS Model Bridge.cmd"
+            script.write_bytes((launcher.ROOT / script.name).read_bytes())
+            root = os.environ["SystemRoot"]
+            command = [str(Path(root) / "System32/cmd.exe"), "/d", "/c", script.name]
+            with subprocess.Popen(command, cwd=tmp, env={"SystemRoot": root}, stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                try:
+                    self.assertEqual(child.wait(timeout=5), 1)
+                finally:
+                    child.stdin.close()
 
     @patch("launch_desktop.can_prompt", return_value=True)
     def test_interactive_launcher_keeps_hidden_input(self, can_prompt):

@@ -7,12 +7,14 @@ set "TMPDIR=%TEMP%"
 if not exist "%TEMP%\" mkdir "%TEMP%" || exit /b 1
 if not exist ".venv\Scripts\python.exe" (
   echo Set up desktop\.venv first. See README.md.
-  pause
-  exit /b 1
+  goto failed
 )
 ".venv\Scripts\python.exe" -I -B launch_desktop.py
-if errorlevel 1 (
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto failed
 endlocal
+exit /b 0
+
+:failed
+rem Keep an interactive window open. timeout exits when input is redirected.
+"%SystemRoot%\System32\timeout.exe" /t -1 2>nul
+exit /b 1
