@@ -25,10 +25,17 @@ const methods = {
 };
 
 function registryKey(output) {
-  // reg.exe uses the same separator on either side of the type. Leave the value intact.
-  const rows = output.split(/\r?\n/).filter(Boolean);
+  // Remove only the final line ending and the matching blank lines around
+  // a formatted reg.exe result. Any extra row belongs to the value.
+  const rows = output.split(/\r?\n/);
+  if (rows.pop() !== "") return;
+  if (rows[0] === "") {
+    rows.shift();
+    if (rows.pop() !== "") return;
+  }
   if (rows.length === 2 && /^HKEY_CURRENT_USER\\Environment$/i.test(rows[0])) rows.shift();
   if (rows.length !== 1) return;
+  // Keep the separators on both sides of the type identical, preserving spaces in the key.
   const match = /^[ \t]*CLAUDE_VPS_API_KEY([ \t]+)(REG_SZ|REG_EXPAND_SZ)\1(.+)$/i.exec(rows[0]);
   if (!match) return;
   const [, , type, key] = match;

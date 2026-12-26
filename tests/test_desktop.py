@@ -80,12 +80,17 @@ class GatewayTests(unittest.TestCase):
         key = secrets.token_urlsafe(24)
         with patch.dict(os.environ, {gateway.URL_VAR: BASE}, clear=True), \
                 patch("getpass.getpass", return_value=key) as prompt, \
+                patch.object(sys, "stdout"), \
                 patch.object(launcher, "app_alias"), \
                 patch.object(launcher, "environment", side_effect=gateway.GatewayError("stop")) as env:
             with self.assertRaisesRegex(gateway.GatewayError, "stop"):
                 launcher.start()
         can_prompt.assert_called_once()
         prompt.assert_called_once()
+        message = prompt.call_args.args[0]
+        self.assertIn(BASE, message)
+        self.assertLess(message.index(BASE), message.index("Gateway key"))
+        self.assertNotIn(key, message)
         env.assert_called_once_with(launcher.STATE, BASE, key)
 
     def test_catalog(self):

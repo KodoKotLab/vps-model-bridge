@@ -110,7 +110,8 @@ test("both registry fallbacks accept literal strings without expanding variable 
 test("registry parsing preserves whitespace in the value and rejects extra lines", async () => {
   for (const type of ["REG_SZ", "REG_EXPAND_SZ"]) {
     for (const value of [" " + fixture, fixture + " ", "\t" + fixture, fixture + "\t",
-                         "bad value " + fixture, fixture + "\r\nmore"]) {
+                         "bad value " + fixture, fixture + "\r\nmore", fixture + "\n",
+                         fixture + "\r\n", fixture + "\r", fixture + "\r\n\r\n", "\n" + fixture]) {
       let hook, calls = 0;
       const options = {
         execFile(file, args, opts, done) {
@@ -125,7 +126,7 @@ test("registry parsing preserves whitespace in the value and rejects extra lines
       await hook({ model: { providerID: "claude-vps" }, request });
       assert.equal(request.headers.has("authorization"), false);
       const readUsage = await usage(options);
-      assert.equal((await readUsage()).state, value.includes("\n") ? "missing" : "invalid_key");
+      assert.equal((await readUsage()).state, /[\r\n]/.test(value) ? "missing" : "invalid_key");
       assert.equal(calls, 0);
     }
   }
@@ -139,7 +140,8 @@ test("registry keys below the gateway minimum never become an authorization head
       let hook, calls = 0;
       const options = {
         execFile(file, args, opts, done) {
-          done(null, "    CLAUDE_VPS_API_KEY    " + type + "    " + key + "\r\n");
+          done(null, "\r\nHKEY_CURRENT_USER\\Environment\r\n    CLAUDE_VPS_API_KEY    " +
+            type + "    " + key + "\r\n\r\n");
         },
         async fetch(url, opts) {
           calls++;
@@ -162,7 +164,8 @@ test("registry keys below the gateway minimum never become an authorization head
 });
 
 test("invalid environment keys stay local and the indicator explains the minimum", async () => {
-  for (const key of [fixture.slice(0, 31), fixture + " ", " " + fixture, fixture + "\n", "é".repeat(32)]) {
+  for (const key of [fixture.slice(0, 31), fixture + " ", " " + fixture, fixture + "\t",
+                     "\t" + fixture, fixture + "\n", fixture + "\r\n", "é".repeat(32)]) {
     let calls = 0;
     const readUsage = await usage({
       key,

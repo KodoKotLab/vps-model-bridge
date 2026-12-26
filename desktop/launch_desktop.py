@@ -149,10 +149,12 @@ def can_prompt():
 
 def start():
     base = endpoint(os.environ.get(URL_VAR))
-    print("Claude gateway:", base)
     key = os.environ.pop(KEY_VAR, "")
     if not key and can_prompt():
-        key = getpass.getpass("Gateway key: ")
+        # Show the destination on the same console as the prompt, even if stdout is piped.
+        key = getpass.getpass(f"Claude gateway: {base}{os.linesep}Gateway key: ")
+    else:
+        print("Claude gateway:", base, flush=True)
     key = validate_key(key)
     alias = app_alias()
     env = environment(STATE, base, key)
