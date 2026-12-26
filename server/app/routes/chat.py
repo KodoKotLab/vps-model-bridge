@@ -59,7 +59,7 @@ def parse(body, settings):
         raise OpenAIError("Model unavailable", code="model_not_found", param="model")
     if body.get("n", 1) != 1:
         raise OpenAIError("Only one response is supported", param="n")
-    require_text_format(body.get("response_format"), "response_format")
+    require_text_format(body, responses=False)
     try:
         req = ChatCompletionRequest.model_validate(body)
     except (ValidationError, RecursionError):

@@ -38,6 +38,25 @@ def app_alias():
     return alias
 
 
+def protects_gateway_key(policy):
+    """Require an explicit exclusion in the local profile, including after manual edits."""
+    if not isinstance(policy, dict):
+        return False
+    # Codex applies explicit assignments after exclusions. Windows names ignore case.
+    assignments = policy.get("set", {})
+    if not isinstance(assignments, dict) or any(name.upper() == KEY_VAR for name in assignments):
+        return False
+    if "filters" in policy:
+        filters = policy["filters"]
+        if not isinstance(filters, dict) or "exclude" in policy or "include_only" in policy:
+            return False
+        matches = [action for name, action in filters.items() if name.upper() == KEY_VAR]
+        return matches == ["exclude"]
+    excluded = policy.get("exclude")
+    return (isinstance(excluded, list) and all(isinstance(name, str) for name in excluded)
+            and KEY_VAR in excluded)
+
+
 def config(state, base):
     base = endpoint(base)
     path = state / "profile/config.toml"
@@ -48,6 +67,9 @@ def config(state, base):
     if path.resolve() != path:
         raise GatewayError("Unexpected profile location.")
     cfg = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    if not protects_gateway_key(cfg.get("shell_environment_policy")):
+        raise GatewayError("Check shell_environment_policy in desktop/.local/profile/config.toml. "
+                           f"Exclude {KEY_VAR} and do not assign it via set.")
     expected = dict(name="VPS Model Bridge", base_url=base, env_key=KEY_VAR, wire_api="responses",
                     requires_openai_auth=False, supports_websockets=False, model_catalog_url=base + CATALOG)
     if (cfg.get("model_provider") != "vps-bridge"

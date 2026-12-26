@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 KEY_VAR = "CLAUDE_VPS_API_KEY"
+MIN_KEY_LENGTH = 32
 URL_VAR = "CLAUDE_VPS_URL"
 SAMPLE = "https://gateway.example.invalid/api/v1"
 CATALOG = "/codex/models"
@@ -37,18 +38,21 @@ def endpoint(value):
 
 
 def validate_key(key):
-    if not key or not key.isascii() or not key.isprintable() or " " in key:
-        raise GatewayError("Enter the raw gateway key without spaces or a Bearer prefix.")
+    if (not isinstance(key, str) or len(key) < MIN_KEY_LENGTH
+            or not key.isascii() or not key.isprintable() or " " in key):
+        raise GatewayError(f"Enter a gateway key of at least {MIN_KEY_LENGTH} printable ASCII characters "
+                           "without spaces or a Bearer prefix.")
     return key
 
 
 def fetch(base, key, route):
     limit = {CATALOG: 1_048_576, USAGE: 65_536}[route]
     url = urlsplit(endpoint(base))
+    key = validate_key(key)
     conn = http.client.HTTPSConnection(url.hostname, port=url.port, timeout=10)
     try:
         conn.request("GET", url.path + route, headers={
-            "Authorization": "Bearer " + validate_key(key),
+            "Authorization": "Bearer " + key,
             "Accept": "application/json", "Cache-Control": "no-cache",
         })
         response = conn.getresponse()

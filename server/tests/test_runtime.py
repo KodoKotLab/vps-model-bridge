@@ -33,10 +33,23 @@ def api(settings):
         yield client
 
 
-@pytest.mark.parametrize("key", ["", "two words", "a\nb", "é"])
+@pytest.mark.parametrize("key", ["", "x", "x" * 31, "two words", "a\nb", "é",
+                                 "x" * 32 + " ", "x" * 32 + "\n", "é" * 32])
 def test_requires_authentication_at_startup(key, tmp_path):
     with pytest.raises(ValueError):
         create_app(Settings(api_key=key, workdir=tmp_path))
+
+
+def test_gateway_key_length_boundary(tmp_path):
+    key = secrets.token_urlsafe(24)
+    workdir = tmp_path / "gateway"
+    with pytest.raises(ValueError, match="32") as error:
+        create_app(Settings(api_key=key[:31], workdir=workdir))
+    assert key[:31] not in str(error.value)
+    assert not workdir.exists()
+    assert len(key) == 32
+    with TestClient(create_app(Settings(api_key=key, workdir=workdir))) as client:
+        assert client.get("/v1/models", headers={"Authorization": "Bearer " + key}).status_code == 200
 
 
 @pytest.mark.parametrize("method,path", [
@@ -62,6 +75,17 @@ def test_launcher(monkeypatch, settings):
     options = run.call_args.kwargs
     assert (options["host"], options["port"], options["workers"]) == ("127.0.0.1", 8787, 1)
     assert options["access_log"] is False
+    assert "CCI_API_KEY" not in os.environ
+
+
+def test_launcher_rejects_short_key_without_echoing_it(monkeypatch, capsys):
+    key = secrets.token_urlsafe(16)
+    monkeypatch.setenv("CCI_API_KEY", key)
+    with patch("uvicorn.run") as run, pytest.raises(SystemExit, match="32") as error:
+        runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"), run_name="__main__")
+    run.assert_not_called()
+    captured = capsys.readouterr()
+    assert key not in str(error.value) + captured.out + captured.err
     assert "CCI_API_KEY" not in os.environ
 
 
@@ -126,6 +150,39 @@ def test_output_format_is_checked_before_generation(api, monkeypatch, stream, re
     if responses:
         r = api.post(path, json=body | {"text": []})
         assert not calls and r.status_code == 400 and r.json()["error"]["param"] == "text"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+def test_misplaced_format_is_rejected_before_stream_or_cli(api, monkeypatch, stream, responses):
+    calls = []
+
+    async def output(*args):
+        calls.append(True)
+        yield json.dumps({"type": "result", "subtype": "success", "result": "plain reply"})
+
+    monkeypatch.setattr(cli, "lines", output)
+    if responses:
+        path, param, correct = "/v1/responses", "response_format", "text.format"
+        body = {"model": "sonnet", "input": "test", "stream": stream}
+        valid = {"text": {"format": {"type": "text"}}}
+    else:
+        path, param, correct = CHAT, "text.format", "response_format"
+        body = BODY | {"stream": stream}
+        valid = {"response_format": {"type": "text"}}
+    for fmt in ({"type": "json_schema", "name": "private_schema"}, {"type": "json_object"},
+                {"type": "text"}, None):
+        wrong = {"response_format": fmt} if responses else {"text": {"format": fmt}}
+        for extra in (wrong, valid | wrong):
+            r = api.post(path, json=body | extra)
+            assert not calls
+            assert r.status_code == 400 and r.headers["content-type"].startswith("application/json")
+            error = r.json()["error"]
+            assert error["param"] == param and error["code"] == "unsupported_parameter"
+            assert correct in error["message"] and "private_schema" not in r.text
+    r = api.post(path, json=body | {"text.format": {"type": "json_object"}})
+    assert not calls
+    assert r.status_code == 400 and r.json()["error"]["param"] == "text.format"
 
 
 @pytest.mark.parametrize("stream", [False, True])

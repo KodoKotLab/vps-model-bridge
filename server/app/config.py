@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
+MIN_KEY_LENGTH = 32
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 ALIASES = ("sonnet", "opus", "haiku", "fable")
 
@@ -36,8 +37,10 @@ class Settings:
 
     def verify(self):
         token = self.api_key
-        if not token or not token.isascii() or not token.isprintable() or " " in token:
-            raise ValueError("Provide the raw gateway key, printable ASCII without spaces.")
+        if (not isinstance(token, str) or len(token) < MIN_KEY_LENGTH
+                or not token.isascii() or not token.isprintable() or " " in token):
+            raise ValueError(f"Use a random gateway key of at least {MIN_KEY_LENGTH} printable ASCII "
+                             "characters without spaces.")
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.workdir.is_symlink():
             raise ValueError("Refusing a linked work directory.")

@@ -30,9 +30,20 @@ class GatewayTests(unittest.TestCase):
                 gateway.endpoint(value)
 
     def test_invalid_key(self):
-        for key in ("", None, "\n", "two words", "a\r\nb", "🔑"):
+        for key in ("", None, "x", "x" * 31, "\n", "two words", "a\r\nb", "🔑",
+                    "x" * 32 + "\n", "x" * 32 + " ", "é" * 32):
             with self.assertRaises(gateway.GatewayError):
                 gateway.validate_key(key)
+
+    @patch("gateway.http.client.HTTPSConnection")
+    def test_short_key_stops_before_request(self, https):
+        key = secrets.token_urlsafe(24)
+        self.assertEqual(len(key), 32)
+        self.assertEqual(gateway.validate_key(key), key)
+        with self.assertRaisesRegex(gateway.GatewayError, "32") as error:
+            gateway.fetch(BASE, key[:31], gateway.CATALOG)
+        self.assertNotIn(key[:31], str(error.exception))
+        https.assert_not_called()
 
     def test_catalog(self):
         self.assertTrue(gateway.supported(CATALOG, "sonnet", "max"))
@@ -97,6 +108,55 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.GatewayError):
                 launcher.environment(state, BASE, key)
             fetch.assert_not_called()
+
+    @patch("launch_desktop.fetch", return_value=CATALOG)
+    def test_shell_policy_checked_before_catalog_access(self, fetch):
+        key = secrets.token_urlsafe(32)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            (state / "profile").mkdir()
+            launcher.config(state, BASE)
+            path = state / "profile/config.toml"
+            prefix, marker, _ = path.read_text(encoding="utf-8").partition("[shell_environment_policy]")
+            self.assertTrue(marker)
+            section = marker + "\n"
+            for policy in (
+                "", section + 'exclude = false',
+                section + 'exclude = []',
+                section + 'exclude = "CLAUDE_VPS_API_KEY"',
+                section + 'exclude = ["OTHER"]',
+                section + 'exclude = ["CLAUDE_VPS_API_KEY", 1]',
+                section + 'exclude = ["CLAUDE_VPS_API_KEY"]\nset = "invalid"',
+                section + 'exclude = ["CLAUDE_VPS_API_KEY"]\nset.claude_vps_api_key = "override"',
+                section + 'filters = ["CLAUDE_VPS_API_KEY"]',
+                section + 'filters.CLAUDE_VPS_API_KEY = "include"',
+                section + 'filters.CLAUDE_VPS_API_KEY = "exclude"\nfilters.claude_vps_api_key = "include"',
+                section + 'filters.CLAUDE_VPS_API_KEY = "exclude"\nset.CLAUDE_VPS_API_KEY = "override"',
+                section + 'filters.CLAUDE_VPS_API_KEY = "exclude"\ninclude_only = ["PATH"]',
+                section + 'exclude = ["CLAUDE_VPS_API_KEY"]\nfilters.OTHER = "include"',
+            ):
+                with self.subTest(policy=policy):
+                    path.write_text(prefix + policy, encoding="utf-8")
+                    with self.assertRaisesRegex(gateway.GatewayError, "shell_environment_policy") as error:
+                        launcher.environment(state, BASE, key)
+                    self.assertNotIn(key, str(error.exception))
+                    fetch.assert_not_called()
+                    self.assertEqual(path.read_text(encoding="utf-8"), prefix + policy)
+
+    def test_additional_shell_exclusions_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            (state / "profile").mkdir()
+            launcher.config(state, BASE)
+            path = state / "profile/config.toml"
+            prefix = path.read_text(encoding="utf-8").split("[shell_environment_policy]")[0]
+            for policy in ('exclude = ["OTHER", "CLAUDE_VPS_API_KEY"]',
+                           'filters.CLAUDE_VPS_API_KEY = "exclude"\nfilters.OTHER = "exclude"'):
+                with self.subTest(policy=policy):
+                    text = prefix + "[shell_environment_policy]\n" + policy + '\nset.LANG = "C"\n'
+                    path.write_text(text, encoding="utf-8")
+                    launcher.config(state, BASE)
+                    self.assertEqual(path.read_text(encoding="utf-8"), text)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows quota meter")

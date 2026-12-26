@@ -7,8 +7,24 @@ from pydantic import AliasChoices, BaseModel, Field, StrictBool, field_validator
 from app.errors import OpenAIError
 
 
-def require_text_format(value, param: str) -> None:
-    """Never silently downgrade an output schema to unconstrained text."""
+def require_text_format(body: dict, *, responses: bool) -> None:
+    """Check the wire fields before either API discards unknown parameters."""
+    text = body.get("text")
+    if responses:
+        if "response_format" in body:
+            raise OpenAIError("Use text.format for Responses", code="unsupported_parameter",
+                              param="response_format")
+        if "text.format" in body:
+            raise OpenAIError("Nest format inside the text object", code="unsupported_parameter",
+                              param="text.format")
+        if text is not None and not isinstance(text, dict):
+            raise OpenAIError("Expected an object", param="text")
+        value, param = (text or {}).get("format"), "text.format"
+    else:
+        if "text.format" in body or (isinstance(text, dict) and "format" in text):
+            raise OpenAIError("Use response_format for Chat Completions", code="unsupported_parameter",
+                              param="text.format")
+        value, param = body.get("response_format"), "response_format"
     if value is not None and value != {"type": "text"}:
         raise OpenAIError("Only plain text output is supported", code="unsupported_parameter", param=param)
 
