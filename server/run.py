@@ -3,6 +3,7 @@ import getpass
 import os
 from pathlib import Path
 import sys
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -35,7 +36,12 @@ def can_prompt():
 def main():
     key = os.environ.pop("CCI_API_KEY", "")
     if not key and can_prompt():
-        key = getpass.getpass("Gateway key: ")
+        try:
+            # getpass warns before falling back to input that may be echoed.
+            with warnings.catch_warnings(action="error", category=getpass.GetPassWarning):
+                key = getpass.getpass("Gateway key: ")
+        except (getpass.GetPassWarning, EOFError, OSError):
+            sys.exit("Hidden key input unavailable. Set CCI_API_KEY or use an interactive console.")
     try:
         service = create_app(Settings(api_key=key))
     except ValueError as error:

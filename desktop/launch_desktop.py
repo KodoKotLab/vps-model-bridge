@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tomllib
+import warnings
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))  # The .cmd starts Python in isolated mode.
@@ -151,8 +152,12 @@ def start():
     base = endpoint(os.environ.get(URL_VAR))
     key = os.environ.pop(KEY_VAR, "")
     if not key and can_prompt():
-        # Show the destination on the same console as the prompt, even if stdout is piped.
-        key = getpass.getpass(f"Claude gateway: {base}{os.linesep}Gateway key: ")
+        try:
+            # Keep the destination and prompt together and refuse echoed input.
+            with warnings.catch_warnings(action="error", category=getpass.GetPassWarning):
+                key = getpass.getpass(f"Claude gateway: {base}{os.linesep}Gateway key: ")
+        except (getpass.GetPassWarning, EOFError, OSError):
+            raise GatewayError(f"Hidden key input unavailable. Set {KEY_VAR} or use an interactive console.") from None
     else:
         print("Claude gateway:", base, flush=True)
     key = validate_key(key)

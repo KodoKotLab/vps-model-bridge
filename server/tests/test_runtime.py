@@ -1,5 +1,7 @@
 """Tests use synthetic data, no account, HTTP listener or real model."""
 import asyncio
+import getpass
+import io
 import json
 import os
 from pathlib import Path
@@ -114,6 +116,24 @@ def test_interactive_launcher_still_prompts(monkeypatch, settings):
         launcher.main()
     prompt.assert_called_once()
     assert run.call_args.args[0].state.settings.api_key == settings.api_key
+
+
+def test_launcher_stops_before_echoed_input(monkeypatch, settings, capsys):
+    import run as launcher
+    monkeypatch.delenv("CCI_API_KEY", raising=False)
+    stream = io.StringIO(settings.api_key + "\n")
+    monkeypatch.setattr(sys, "stdin", stream)
+    # Exercise Python's real fallback without touching a terminal or starting a server.
+    with patch.object(launcher, "can_prompt", return_value=True), \
+            patch("getpass.getpass", getpass.fallback_getpass), \
+            patch.object(launcher, "create_app") as create, patch("uvicorn.run") as run:
+        with pytest.raises(SystemExit, match="CCI_API_KEY") as error:
+            launcher.main()
+    assert stream.tell() == 0
+    create.assert_not_called()
+    run.assert_not_called()
+    captured = capsys.readouterr()
+    assert settings.api_key not in str(error.value) + captured.out + captured.err
 
 
 def test_independent_catalogs(settings):

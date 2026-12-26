@@ -1,6 +1,8 @@
 """Offline unit tests. Do not start Desktop, read an account or contact a gateway."""
 from contextlib import closing
 from decimal import Decimal
+import getpass
+import io
 import json
 import os
 from pathlib import Path
@@ -92,6 +94,19 @@ class GatewayTests(unittest.TestCase):
         self.assertLess(message.index(BASE), message.index("Gateway key"))
         self.assertNotIn(key, message)
         env.assert_called_once_with(launcher.STATE, BASE, key)
+
+    def test_interactive_launcher_never_accepts_echoed_input(self):
+        stream = io.StringIO(secrets.token_urlsafe(24) + "\n")
+        with patch.dict(os.environ, {gateway.URL_VAR: BASE}, clear=True), \
+                patch.object(sys, "stdin", stream), \
+                patch.object(launcher, "can_prompt", return_value=True), \
+                patch("getpass.getpass", getpass.fallback_getpass), \
+                patch.object(launcher, "app_alias") as alias, \
+                patch.object(launcher, "environment", side_effect=AssertionError):
+            with self.assertRaisesRegex(gateway.GatewayError, gateway.KEY_VAR):
+                launcher.start()
+        alias.assert_not_called()
+        self.assertEqual(stream.tell(), 0)
 
     def test_catalog(self):
         self.assertTrue(gateway.supported(CATALOG, "sonnet", "max"))
