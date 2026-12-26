@@ -73,19 +73,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function tick() {
     if (closed) return;
-    if (!active()) { previous = ""; afterTurn = 0; return; }
+    if (!active()) { previous = ""; return; }
     const now = system.Now();
     const dir = composer.Directory() || ".";
-    if (previous !== dir) { previous = dir; next = 0; changed.Fire(); }
+    if (previous !== dir) { previous = dir; next = cacheUntil; changed.Fire(); }
     const minute = Math.floor(now / 60000);
     if (minute !== lastMinute) { lastMinute = minute; changed.Fire(); }
-    // Keep an idle event pending even when an older RPC updates the periodic timer.
-    if (busy) return;
-    if (afterTurn && now >= afterTurn && now >= cacheUntil) {
-      afterTurn = 0;
-      next = 0;
-    }
-    if (now >= next) task.spawn(refresh);
+    // Pause while inactive. Only consume an idle event on a fresh read, never a cache hit.
+    const due = afterTurn ? Math.max(afterTurn, cacheUntil) : next;
+    if (busy || now < due) return;
+    afterTurn = 0;
+    task.spawn(refresh);
   }
 
   function timing(now) {
@@ -184,7 +182,7 @@ module.exports = plugin.defineWindow((ctx) => {
     composer.FocusChanged.Connect(resume),
     server.Connected.Connect(resume),
     server.OnEvent("session.idle").Connect(() => {
-      if (!closed && active()) afterTurn = system.Now() + 1500;
+      if (!closed && !afterTurn && active()) afterTurn = system.Now() + 1500;
     }),
   ];
   const timer = setInterval(tick, 2000);

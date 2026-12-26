@@ -270,3 +270,28 @@ test("session.idle survives a pending RPC and waits for the five-second cache", 
   assert.equal(state.requests, 3);
   cleanup();
 });
+
+test("switching away and back suspends the pending refresh until the cache expires", async () => {
+  const { state, tick, done, cleanup } = mountWindow();
+  await done();
+  state.time += 0.25;
+  state.idle();
+  state.active = false;
+  state.time = now + 2;
+  tick();
+  assert.equal(state.requests, 1);
+  state.active = true;
+  state.time = now + 4;
+  tick();
+  await done();
+  assert.equal(state.requests, 1);
+  state.time = now + 6;
+  tick();
+  await done();
+  assert.equal(state.requests, 2);
+  state.time += 2;
+  tick();
+  await done();
+  assert.equal(state.requests, 2);
+  cleanup();
+});
