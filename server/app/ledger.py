@@ -27,7 +27,7 @@ class Record:
 @dataclass(frozen=True)
 class Turn:
     prefix: str
-    context: str
+    definitions: dict[str, str]
     updates: dict[str, Record]
 
 
@@ -47,7 +47,11 @@ class CallLedger:
         # Only the explicit top-level instructions are per-turn settings.
         # All actual messages, including system/developer input items, stay bound.
         leading = int(req._has_instructions)
-        context = digest(req.model, req.messages[0].content if leading else None)
+        instructions = req.messages[0].content if leading else None
+        definitions = {
+            entry.function.name: digest(req.model, instructions, entry.function.model_dump(exclude_none=True))
+            for entry in req.tools or ()
+        }
         prefix = digest("responses-history-v1")
         updates = {}
         for index, msg in enumerate(req.messages[leading:], start=leading):
@@ -58,8 +62,8 @@ class CallLedger:
                 if (record is None or call.id in self.claimed or record.batch != batch
                         or record.signature != signature):
                     reject()
-                if record.result is None and record.context != context:
-                    reject("Finish pending tools before changing the model or instructions")
+                if record.result is None and record.context != definitions.get(call.function.name):
+                    reject("Finish pending tools before changing the model, instructions or function")
             if msg.role == "tool":
                 key = msg.tool_call_id
                 record = self.calls[key]  # The parser already paired all calls and results.
@@ -68,14 +72,14 @@ class CallLedger:
                     if record.result != signature or index == len(req.messages) - 1:
                         reject("Tool result already submitted", "duplicate_call_id")
                 else:
-                    updates[key] = Record(record.signature, record.batch, context, signature)
+                    updates[key] = Record(record.signature, record.batch, record.context, signature)
             prefix = digest(prefix, msg.model_dump(exclude_none=True))
 
         if req.messages[-1].role == "tool" and not req.tools:
             raise OpenAIError("Repeat tool declarations", code="missing_tools", param="tools")
         if updates and (req.messages[-1].role != "tool" or set(updates) != next(iter(updates.values())).batch):
             reject("Expected one complete pending batch")
-        transaction = Turn(prefix, context, updates)
+        transaction = Turn(prefix, definitions, updates)
         self.claimed.update(dict.fromkeys(updates, transaction))
         return transaction
 
@@ -92,13 +96,13 @@ class CallLedger:
                 wire = aliases[(item.get("namespace"), item["name"])]
                 if key in self.calls or key in issued:
                     reject()
-                issued[key] = digest(prefix, wire, json.loads(item["arguments"]))
+                issued[key] = (digest(prefix, wire, json.loads(item["arguments"])), turn.definitions[wire])
         batch = frozenset(issued)
         if len(issued) > self.limit:
             reject("Too many tool calls")
         self.calls.update(turn.updates)
-        for key, signature in issued.items():
-            self.calls[key] = Record(signature, batch, turn.context)
+        for key, (signature, definition) in issued.items():
+            self.calls[key] = Record(signature, batch, definition)
         while len(self.calls) > self.limit:
             self.calls.popitem(last=False)
 

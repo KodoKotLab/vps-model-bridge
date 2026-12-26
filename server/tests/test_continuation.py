@@ -1,15 +1,17 @@
 """Changing settings after completed calls should not invalidate the user's transcript."""
+import asyncio
 from copy import deepcopy
 import json
 import secrets
 
 from fastapi.testclient import TestClient
 import pytest
+from starlette.requests import ClientDisconnect
 
 from app import cli
 from app.config import Settings
 from app.main import create_app
-from app.routes.codex import parse, model_info
+from app.routes.codex import parse, model_info, relay
 
 URL = "/v1/responses"
 TOOL = {"type": "function", "name": "echo"}
@@ -102,6 +104,8 @@ def test_switch_keeps_historical_evidence(scenario, index, patch):
 
 @pytest.mark.parametrize("wrong", [
     {"model": "opus"}, {"instructions": "changed"}, {"tools": []},
+    {"tools": [TOOL | {"description": "changed"}]},
+    {"tools": [TOOL | {"parameters": {"type": "object", "required": ["argument"]}}]},
 ])
 def test_pending_calls_remain_bound_and_single_use(scenario, wrong):
     client, issue, sent = scenario
@@ -135,6 +139,36 @@ def test_failed_turn_can_be_retried(scenario, monkeypatch):
     assert client.post(URL, json=data).status_code == 200
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_incomplete_turn_consumes_results_but_creates_no_calls(scenario, monkeypatch, stream):
+    client, issue, _ = scenario
+    data = issue(finish=False)
+
+    async def limited(*args):
+        yield json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "partial"},
+            {"type": "tool_use", "name": cli.PREFIX + "echo", "input": {}},
+        ]}})
+        yield json.dumps({"type": "result", "subtype": "success", "stop_reason": "max_tokens"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "lines", limited)
+        result = client.post(URL, json=data | {"stream": stream})
+    assert result.status_code == 200
+    if stream:
+        records = [json.loads(row[6:]) for row in result.text.splitlines() if row.startswith("data: ")]
+        answer = records[-1]["response"]
+    else:
+        answer = result.json()
+    assert answer["status"] == "incomplete"
+    assert [item["type"] for item in answer["output"]] == ["message"]
+    assert len(client.app.state.codex_calls.calls) == 1
+    assert client.post(URL, json=data).status_code == 400  # already consumed
+    data["input"].extend(answer["output"])
+    data["input"].append({"role": "user", "content": "continue"})
+    assert client.post(URL, json=data | {"tools": [], "model": "opus"}).status_code == 200
+
+
 def test_cannot_mix_history_with_new_system_input(scenario):
     client, issue, sent = scenario
     data = deepcopy(issue())
@@ -156,3 +190,63 @@ def test_concurrent_claim_and_late_cleanup(scenario):
     assert client.post(URL, json=data).status_code == 400
     ledger.release(second)
     assert client.post(URL, json=data).status_code == 200
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_disconnect_immediately_after_first_callable_item(scenario, parallel):
+    client, _, sent = scenario
+    ledger = client.app.state.codex_calls
+    data = {"model": "sonnet", "tools": [TOOL], "input": [{"role": "user", "content": "ask"}]}
+    req, names = parse(data, [model_info("sonnet", "Sonnet", 1, {"high"})], ledger)
+
+    async def frames():
+        items = [{"index": n, "id": f"call_{n}", "function": {"name": "echo", "arguments": "{}"}}
+                 for n in range(2 if parallel else 1)]
+        chunk = {"choices": [{"delta": {"tool_calls": items}, "finish_reason": "tool_calls"}]}
+        yield "data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n"
+
+    async def disconnect():
+        stream = relay(frames(), req, names, ledger, ledger.accept(req))
+        try:
+            async for event in stream:
+                if event["type"] == "response.output_item.done":
+                    assert len(ledger.calls) == (2 if parallel else 1)
+                    return event["item"]
+        finally:
+            await stream.aclose()
+
+    call = asyncio.run(disconnect())
+    data["input"] += [call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}]
+    r = client.post(URL, json=data)
+    if parallel:
+        assert r.status_code == 400 and not sent  # never accept a partial batch
+    else:
+        assert r.status_code == 200
+        assert client.post(URL, json=data).status_code == 400
+
+
+def test_asgi_client_receives_call_then_disconnects(scenario):
+    client, _, _ = scenario
+    data = {"model": "sonnet", "tools": [TOOL], "input": [{"role": "user", "content": "ask"}]}
+    app = client.app
+    scope = {
+        "type": "http", "asgi": {"spec_version": "2.4"}, "method": "POST", "path": URL,
+        "query_string": b"", "headers": [(b"authorization", b"Bearer " + app.state.settings.api_key.encode())],
+    }
+    actions = []
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(data | {"stream": True}).encode()}
+
+    async def send(message):
+        body = message.get("body", b"")
+        if body.startswith(b"event: response.output_item.done\n"):
+            actions.append(json.loads(body.split(b"data: ", 1)[1])["item"])
+            raise OSError("disconnected")
+
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(app(scope, receive, send))
+    call, = actions
+    data["input"].extend([call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}])
+    assert client.post(URL, json=data).status_code == 200
+    assert client.post(URL, json=data).status_code == 400

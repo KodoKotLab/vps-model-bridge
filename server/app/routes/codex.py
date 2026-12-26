@@ -85,11 +85,15 @@ def parse(body, allowed, ledger):
 
 
 async def relay(source, req, names, ledger, transaction):
+    def commit(output):
+        # A length-limited reply consumes its inputs but issues no unfinished calls.
+        ledger.finish(transaction, output, names)
+        ledger.release(transaction)
+
     try:
-        async with aclosing(events(source, req.model, names, issued=ledger.calls)) as stream:
+        async with aclosing(events(source, req.model, names, issued=ledger.calls,
+                                   before_done=commit)) as stream:
             async for event in stream:
-                if event['type'] == 'response.completed':
-                    ledger.finish(transaction, event['response']['output'], names)
                 yield event
     finally:
         ledger.release(transaction)

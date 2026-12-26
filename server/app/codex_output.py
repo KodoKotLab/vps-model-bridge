@@ -132,7 +132,7 @@ class _Call:
             raise _Failure('invalid_tool_call')
 
 
-async def events(source: Source, model: str, names: Names, *, issued=()) -> AsyncIterator[dict]:
+async def events(source: Source, model: str, names: Names, *, issued=(), before_done=None) -> AsyncIterator[dict]:
     """Emit immutable snapshots. Never release an executable done item on failure."""
     seq = count()
     base = dict(id='resp_' + uuid4().hex, object='response', created_at=int(time.time()), model=model)
@@ -226,21 +226,28 @@ async def events(source: Source, model: str, names: Names, *, issued=()) -> Asyn
     if status == 'incomplete':
         final['incomplete_details'] = {'reason': 'max_output_tokens'}
     arguments = {call.index: ''.join(call.args) for call in calls.values()}
+    completed_events = []
     for i, item in enumerate(items):
         if item['type'] == 'message':
             part = dict(type='output_text', text=''.join(text), annotations=[])
-            yield event('response.output_text.done', **coords, text=part['text'])
-            yield event('response.content_part.done', **coords, part=part)
+            completed_events.append(event('response.output_text.done', **coords, text=part['text']))
+            completed_events.append(event('response.content_part.done', **coords, part=part))
             done = dict(item, status=status, content=[part])
         elif status == 'incomplete':
             # Codex may execute a function as soon as it sees output_item.done.
             continue
         else:
             done = dict(item, status=status, arguments=arguments[i])
-            yield event('response.function_call_arguments.done', item_id=item['id'],
-                        output_index=i, arguments=arguments[i], name=item['name'])
+            completed_events.append(event('response.function_call_arguments.done', item_id=item['id'],
+                                          output_index=i, arguments=arguments[i], name=item['name']))
         final['output'].append(done)
-        yield event('response.output_item.done', output_index=i, item=done)
+        completed_events.append(event('response.output_item.done', output_index=i, item=done))
+    # A client may act on the first done item and disconnect immediately.
+    # Register the entire validated batch before exposing any executable item.
+    if before_done is not None:
+        before_done(final['output'])
+    for completed in completed_events:
+        yield completed
     yield event('response.' + status, response=final)
 
 

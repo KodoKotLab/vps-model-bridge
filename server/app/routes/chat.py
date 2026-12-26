@@ -63,6 +63,15 @@ def parse(body, settings):
         req = ChatCompletionRequest.model_validate(body)
     except (ValidationError, RecursionError):
         raise OpenAIError("Check text messages and function definitions") from None
+    for index, tool in enumerate(body.get("tools") or []):
+        strict = tool["function"].get("strict")
+        if strict is not None and strict is not False:
+            raise OpenAIError("Strict tool validation is not supported", code="unsupported_tool",
+                              param=f"tools[{index}].function.strict")
+    parallel = body.get("parallel_tool_calls", True)
+    if not isinstance(parallel, bool) or (not parallel and req.tools and req.tool_choice != "none"):
+        raise OpenAIError("Serial-only tool calls are not supported", code="unsupported_parameter",
+                          param="parallel_tool_calls")
     if req.effort == "none":
         req.effort = None
     if req.effort is not None and req.effort not in LEVELS:

@@ -94,6 +94,44 @@ def test_bound_body(api, monkeypatch):
         assert api.post(path, content=b"!").status_code == 400
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("strict,parallel,param", [
+    (True, True, "tools[0].function.strict"),
+    (False, False, "parallel_tool_calls"),
+    (False, "no", "parallel_tool_calls"),
+])
+def test_chat_rejects_unsupported_function_contracts(api, monkeypatch, stream, strict, parallel, param):
+    monkeypatch.setattr(cli, "lines", lambda *_: pytest.fail("unexpected CLI"))
+    body = BODY | {"stream": stream, "parallel_tool_calls": parallel, "tools": [
+        {"type": "function", "function": {"name": "echo", "strict": strict}},
+    ]}
+    r = api.post(CHAT, json=body)
+    assert r.status_code == 400 and r.json()["error"]["param"] == param
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+def test_token_usage_includes_written_and_read_cache(api, monkeypatch, stream, responses):
+    async def cached(*args):
+        yield json.dumps({"type": "result", "subtype": "success", "result": "ok", "usage": {
+            "input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 5000,
+            "output_tokens": 20,
+        }})
+    monkeypatch.setattr(cli, "lines", cached)
+    body = {"input": "hello", "model": "sonnet"} if responses else BODY | {"stream_options": {"include_usage": True}}
+    result = api.post("/v1/responses" if responses else CHAT, json=body | {"stream": stream})
+    assert result.status_code == 200
+    if stream:
+        records = [json.loads(row[6:]) for row in result.text.splitlines() if row.startswith("data: {")]
+        data = records[-1]["response"] if responses else records[-1]
+    else:
+        data = result.json()
+    usage = data["usage"]
+    assert usage["input_tokens" if responses else "prompt_tokens"] == 5110
+    assert usage["output_tokens" if responses else "completion_tokens"] == 20
+    assert usage["total_tokens"] == 5130
+
+
 def test_no_credentials_or_prompts_in_argv(settings, monkeypatch, tmp_path):
     for name in ("CLAUDE_VPS_API_KEY", "CCI_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"):
         monkeypatch.setenv(name, settings.api_key)

@@ -111,10 +111,19 @@ async def lines(settings, req):
 
 def usage_of(result):
     fields = result.get("usage") or {}
-    a, b = fields.get("input_tokens", 0), fields.get("output_tokens", 0)
-    if type(a) is not int or type(b) is not int or min(a, b) < 0:
-        raise UpstreamFailure("server_error")
-    return {"prompt_tokens": a, "completion_tokens": b, "total_tokens": a + b}
+
+    def count(name):
+        value = fields.get(name)
+        if value is None:
+            return 0
+        if type(value) is not int or value < 0:
+            raise UpstreamFailure("server_error")
+        return value
+
+    prompt = sum(count(key) for key in ("input_tokens", "cache_read_input_tokens",
+                                       "cache_creation_input_tokens"))
+    completion = count("output_tokens")
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
 
 
 async def generate(settings, req):
