@@ -158,6 +158,41 @@ def test_invalid_chat_is_local(change, api, monkeypatch):
     assert api.post(CHAT, json=BODY | change).status_code == 400
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("option", [{}, {"n": None}, {"n": 1}], ids=["omitted", "null", "one"])
+def test_chat_single_choice(api, monkeypatch, stream, option):
+    calls = []
+
+    async def frames(*args):
+        calls.append(True)
+        yield json.dumps({"type": "result", "subtype": "success", "result": "Привет 🌍"})
+
+    monkeypatch.setattr(cli, "lines", frames)
+    response = api.post(CHAT, json=BODY | option | {"stream": stream})
+    assert response.status_code == 200 and calls == [True]
+    if stream:
+        assert response.text.endswith("data: [DONE]\n\n")
+        assert "Привет 🌍" in response.text and '"error"' not in response.text
+    else:
+        choice, = response.json()["choices"]
+        assert choice["message"]["content"] == "Привет 🌍"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("value", [True, False, 1.0, "1", 0, 2, [], {}])
+def test_chat_invalid_n_never_starts_cli(api, monkeypatch, stream, value):
+    calls = []
+
+    async def frames(*args):
+        calls.append(True)
+        yield json.dumps({"type": "result", "subtype": "success", "result": "unexpected"})
+
+    monkeypatch.setattr(cli, "lines", frames)
+    response = api.post(CHAT, json=BODY | {"stream": stream, "n": value})
+    assert not calls and response.status_code == 400
+    assert response.json()["error"]["param"] == "n"
+
+
 def test_bound_body(api, monkeypatch):
     monkeypatch.setattr(chat, "BODY_LIMIT", 4)
     for path in (CHAT, "/v1/responses"):
@@ -569,6 +604,43 @@ def test_stream_disconnected_before_start():
     with pytest.raises(ClientDisconnect):
         asyncio.run(send())
     assert closed == [True]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+@pytest.mark.parametrize("source", ["delta", "assistant", "result"])
+def test_invalid_cli_unicode_fails_cleanly(api, monkeypatch, stream, responses, source):
+    def delta(text):
+        return json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": text}}})
+
+    async def frames(*args):
+        # JSON escapes can encode an unpaired surrogate even on a valid UTF-8 pipe.
+        yield delta("prefix")
+        if source == "delta":
+            yield delta("do-not-emit\ud800")
+        if source == "assistant":
+            block = {"type": "text", "text": "prefix-do-not-emit\udc00"}
+            yield json.dumps({"type": "assistant", "message": {"content": [block]}})
+        text = "prefixdo-not-emit\ud800" if source in ("result", "delta") else "prefix"
+        yield json.dumps({"type": "result", "subtype": "success", "result": text})
+
+    monkeypatch.setattr(cli, "lines", frames)
+    path, body = ("/v1/responses", {"model": "sonnet", "input": "hello"}) if responses else (CHAT, BODY)
+    response = api.post(path, json=body | {"stream": stream})
+    assert "do-not-emit" not in response.text and "UnicodeEncodeError" not in response.text
+    if not stream:
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "server_error"
+        return
+    assert response.status_code == 200 and "prefix" in response.text
+    events = [json.loads(row[6:]) for row in response.text.splitlines() if row.startswith("data: {")]
+    if responses:
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["error"]["code"] == "server_error"
+        assert "response.completed" not in response.text
+    else:
+        assert events[-1]["error"]["code"] == "server_error"
+        assert response.text.endswith("data: [DONE]\n\n") and response.text.count("[DONE]") == 1
 
 
 @pytest.mark.parametrize("frames", [

@@ -91,7 +91,9 @@ async def read_body(request):
 def parse(body, settings):
     if body.get("model") not in settings.chat_models:
         raise OpenAIError("Model unavailable", code="model_not_found", param="model")
-    if body.get("n", 1) != 1:
+    # Missing and null both select one choice. JSON booleans are not counts.
+    count = body.get("n")
+    if count is not None and (type(count) is not int or count != 1):
         raise OpenAIError("Only one response is supported", param="n")
     require_text_format(body, responses=False)
     try:
@@ -145,11 +147,18 @@ async def output(settings, req):
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 if part is None:
                     return
+                if isinstance(part, str):
+                    # JSON escapes can decode to lone surrogates. Reject them here
+                    # while both JSON and SSE can still report a CLI error.
+                    part.encode("utf-8")
                 yield part
                 if isinstance(part, cli.End):
                     return
     except TimeoutError:
         raise OpenAIError("CLI timed out", code="timeout", status_code=504) from None
+    except UnicodeError:
+        raise OpenAIError("Invalid text from CLI", status_code=502, code="server_error",
+                          type="upstream_error") from None
     except cli.UpstreamFailure as error:
         code = str(error)
         raise OpenAIError("CLI request failed", status_code=429 if code == "rate_limit_exceeded" else 502,
