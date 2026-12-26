@@ -145,6 +145,32 @@ class QuotaTests(unittest.TestCase):
                 conn.commit()
             self.assertFalse(watcher.changed())
 
+    def test_new_database_while_old_history_remains(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.meter, "PROFILE", Path(tmp)):
+            old = Path(tmp) / "turn_metadata_1.sqlite"
+            new = Path(tmp) / "turn_metadata_2.sqlite"
+            schema = "CREATE TABLE turns (id INTEGER PRIMARY KEY, final_agent_ordinal INTEGER)"
+            with closing(sqlite3.connect(old)) as conn:
+                conn.execute(schema)
+                conn.execute("INSERT INTO turns VALUES (1, 1)")
+                conn.commit()
+            watcher = self.meter.Watcher()
+            self.assertFalse(watcher.changed())
+            with closing(sqlite3.connect(new)) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(schema)
+                # The first completed turn can have the same numeric marker as the older file.
+                conn.execute("INSERT INTO turns VALUES (1, 1)")
+                conn.commit()
+                self.assertTrue(watcher.changed())
+                self.assertFalse(watcher.changed())
+                conn.execute("INSERT INTO turns VALUES (2, 1)")
+                conn.commit()
+                self.assertTrue(watcher.changed())
+            self.assertFalse(watcher.changed())
+            old.unlink()
+            self.assertFalse(watcher.changed())
+
     def test_remaining(self):
         self.assertEqual(self.meter.QUOTA_TITLE, "Лимиты Claude")
         data = self.meter.normalize({"updated_at": 1000, "five_hour": {"used_percentage": 12.5},

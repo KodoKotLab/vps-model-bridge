@@ -126,31 +126,35 @@ def completed_turns(database):
 
 class Watcher:
     def __init__(self):
-        self.database = self.stamp = self.marker = None
+        self.observed = {}
+        self.started = False
 
     def changed(self):
-        first_poll = self.marker is None
         try:
-            if self.database is None or not self.database.exists():
-                # The file or its turns table may not exist yet. Only history readable
-                # at startup is a baseline; a first completed turn on a later poll counts.
-                self.marker = (0, None, None)
-                self.database = max(PROFILE.glob("turn_metadata_*.sqlite"),
-                                    key=lambda f: f.stat().st_mtime_ns, default=None)
-                self.stamp = None
-                if self.database is None:
-                    return False
-            db = self.database
-            wal = db.with_name(db.name + "-wal")
-            stamp = (db.stat().st_mtime_ns, wal.stat().st_mtime_ns if wal.exists() else None)
-            if stamp == self.stamp:
-                return False
-            marker = completed_turns(db)
-            changed = not first_poll and marker != self.marker
-            self.marker, self.stamp = marker, stamp
-            return changed
-        except (OSError, sqlite3.Error, ValueError):
+            files = set(PROFILE.glob("turn_metadata_*.sqlite"))
+        except OSError:
             return False
+        # A new database can coexist with the old one and reuse its turn IDs.
+        for removed in self.observed.keys() - files:
+            del self.observed[removed]
+        changed = False
+        for db in files:
+            previous, marker = self.observed.get(db, (None, (0, None, None)))
+            try:
+                wal = db.with_name(db.name + "-wal")
+                info = db.stat()
+                log = wal.stat() if wal.exists() else None
+                stamp = (info.st_mtime_ns, info.st_size, (log.st_mtime_ns, log.st_size) if log else None)
+                if stamp == previous:
+                    continue
+                current = completed_turns(db)
+            except (OSError, sqlite3.Error, ValueError):
+                continue  # The file or its turns table may still be under construction.
+            self.observed[db] = stamp, current
+            if self.started and current[0] and current != marker:
+                changed = True
+        self.started = True  # Only history readable on the first poll is a baseline.
+        return changed
 
 
 def theme():
