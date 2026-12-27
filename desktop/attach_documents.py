@@ -2,6 +2,7 @@
 import argparse
 import collections
 import json
+import ntpath
 import os
 from pathlib import Path
 import secrets
@@ -62,6 +63,23 @@ def configuration(client):
     server = {"type": "local", "command": [exe, *args], "codemode": False,
               "protocol": "legacy", "timeout": {"execution": TIMEOUT * 1000}}
     return json.dumps({"mcp": {"servers": {"localdocs": server}}}, ensure_ascii=False, indent=2)
+
+
+def dialog_environment():
+    """Give the Windows picker its folder locations without inheriting client credentials."""
+    names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMDATA", "TEMP", "TMP", "TMPDIR",
+             "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA")
+    env = {name: os.environ[name] for name in names if os.environ.get(name)}
+    # Some MCP launchers pass SystemRoot but filter out SystemDrive.
+    if "SYSTEMDRIVE" not in env:
+        for name in ("SYSTEMROOT", "WINDIR"):
+            drive, _ = ntpath.splitdrive(env.get(name, ""))
+            if len(drive) == 2 and drive.endswith(":"):
+                env["SYSTEMDRIVE"] = drive
+                break
+    if "PROGRAMDATA" not in env and os.environ.get("ALLUSERSPROFILE"):
+        env["PROGRAMDATA"] = os.environ["ALLUSERSPROFILE"]
+    return env
 
 
 def choose():
@@ -186,9 +204,6 @@ class Session:
 
     def run_picker(self, ident, job):
         # A separate process keeps the stdio loop responsive to cancellation and EOF.
-        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
-                                          "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA")
-               if k in os.environ}
         try:
             with self.lock:
                 if self.job is not job:
@@ -196,7 +211,8 @@ class Session:
                 child = self.process = subprocess.Popen(
                     [sys.executable, *FLAGS, str(HERE), "--dialog"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env=env, cwd=HERE.parent, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    env=dialog_environment(), cwd=HERE.parent,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
                 output, _ = child.communicate(timeout=WINDOW)
                 result = json.loads(output)
@@ -262,7 +278,7 @@ class Session:
             if version not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                 version = "2025-11-25"
             self.send(ident, {"protocolVersion": version, "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "localdocs", "version": "1.0.0"}})
+                              "serverInfo": {"name": "localdocs", "version": "1.0.1"}})
         elif op == "ping":
             self.send(ident, {})
         elif op == "tools/list":
@@ -298,7 +314,7 @@ if __name__ == "__main__":
     mode.add_argument("--dialog", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     if options.config:
-        print(configuration(options.config))
+        sys.stdout.buffer.write((configuration(options.config) + "\n").encode("utf-8"))
     elif options.dialog:
         picker()
     else:

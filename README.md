@@ -111,6 +111,8 @@ py -3.12 -I -B .\opencode\prepare.py --url "https://gateway.example.invalid/api/
 
 Скрипт подготовит комплект в `opencode/.local/` и напечатает путь. Установите [настройки и плагины в профиль](opencode/README.md#2-установите-в-профиль-windows). Ключ шлюза хранится в пользовательской переменной Windows `CLAUDE_VPS_API_KEY`. Для проверки выберите **VPS Model Bridge → Claude Sonnet → High**.
 
+Для уже установленных расширений доступна [проверка и обновление с резервной копией](opencode/README.md#обновление-и-диагностика). Обработчик документов [обновляется отдельно](desktop/Documents.md#как-обновить-выбор-документов) и может быть общим для всех трёх клиентов.
+
 Если вы подключаете [собственного провайдера](https://opencode.ai/docs/providers/#custom) без расширений, можно сохранить существующий ID и перечислить модели вручную или настроить [обнаружение через GET /models](https://opencode.ai/docs/providers/#gateway-model-discovery). Доступные серверу псевдонимы задаёт `CCI_CHAT_MODELS`.
 
 ## Codex Desktop

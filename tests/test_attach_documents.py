@@ -56,6 +56,15 @@ class AttachDocumentsTests(unittest.TestCase):
         fields = dict(line.strip().split(": ", 1) for line in dsh.splitlines() if ": " in line)
         self.assertEqual([json.loads(fields["command"]), *json.loads(fields["args"])], COMMAND)
 
+    def test_background_client_without_stderr(self):
+        # Windows background launchers may give Python working pipes but no stderr.
+        code = ("import runpy, sys; sys.stderr = None; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
+        proc = subprocess.run([*COMMAND[:-1], "-c", code, COMMAND[-1]],
+                              input=json.dumps(request(1, "initialize")).encode() + b"\n",
+                              cwd=self.folder, capture_output=True, timeout=15, check=True)
+        self.assertEqual(json.loads(proc.stdout)["result"]["serverInfo"]["name"], "localdocs")
+
     def test_stdio(self):
         output = self.cli(messages=[
             request(1, "initialize", protocolVersion="2025-06-18"),
@@ -151,15 +160,33 @@ class AttachDocumentsTests(unittest.TestCase):
             self.assertIsNone(session.job)
             start.assert_not_called()
 
+    def test_windows_dialog_folders(self):
+        folders = {"SYSTEMROOT": r"D:\Windows", "SYSTEMDRIVE": "C:", "PROGRAMDATA": r"E:\Shared",
+                   "USERPROFILE": r"C:\Users\Example", "TEMP": r"E:\Temp"}
+        with patch.dict(os.environ, {**folders, "OTHER_TOKEN": "unused", "PATH": "unused",
+                                     "CLAUDE_VPS_API_KEY": "unused"}, clear=True):
+            self.assertEqual(picker.dialog_environment(), folders)
+
+    def test_filtered_launcher_environment(self):
+        for name in ("SYSTEMROOT", "WINDIR"):
+            with self.subTest(name=name), patch.dict(os.environ, {
+                    name: r"D:\Windows", "SYSTEMDRIVE": "", "ALLUSERSPROFILE": r"E:\Shared",
+                    "API_KEY": "unused"}, clear=True):
+                env = picker.dialog_environment()
+                self.assertEqual(env, {name: r"D:\Windows", "SYSTEMDRIVE": "D:", "PROGRAMDATA": r"E:\Shared"})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(picker.dialog_environment(), {})
+
     def test_worker_timeout(self):
         session = picker.Session()
         session.job = (1, object())
         with patch.object(session, "send") as send, patch.object(picker.subprocess, "Popen") as start, \
-                patch.dict(os.environ, {"CLAUDE_VPS_API_KEY": "test-only"}):
+                patch.dict(os.environ, {"CLAUDE_VPS_API_KEY": "test-only", "SYSTEMDRIVE": "D:"}):
             child = start.return_value
             child.communicate.side_effect = [subprocess.TimeoutExpired("dialog", picker.WINDOW), (b"", None)]
             session.run_picker(1, session.job)
             self.assertNotIn("CLAUDE_VPS_API_KEY", start.call_args.kwargs["env"])
+            self.assertEqual(start.call_args.kwargs["env"]["SYSTEMDRIVE"], "D:")
             self.assertEqual(start.call_args.args[0], [*COMMAND, "--dialog"])
             child.kill.assert_called_once()
             self.assertTrue(send.call_args.args[1]["isError"])

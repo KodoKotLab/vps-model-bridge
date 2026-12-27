@@ -51,6 +51,11 @@ def build(url):
 
 
 if __name__ == "__main__":
+    # Captured Windows output can otherwise use a legacy code page for paths.
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stderr is not None:
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=os.environ.get(URL_VAR),
                         help="Trusted HTTPS gateway base URL ending in /v1 (default CLAUDE_VPS_URL)")
