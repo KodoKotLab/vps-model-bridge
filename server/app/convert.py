@@ -230,16 +230,26 @@ class Office:
             tag = local(el.tag)
             if tag == "t":
                 yield el.text or ""
-            elif tag in ("tab", "br", "cr"):
-                yield "\t" if tag == "tab" else "\n"
+            elif tag in ("tab", "ptab", "br", "cr"):
+                yield "\t" if tag in ("tab", "ptab") else "\n"
+            elif tag == "noBreakHyphen":
+                yield "\u2011"
+            elif tag == "softHyphen":
+                yield "\u00ad"
+            have_cell = False
             for child in el:
-                yield from visit(child, depth + 1)
-            if tag == "p":
+                if local(child.tag) == "tc":
+                    if have_cell:
+                        yield "\t"
+                    have_cell = True
+                    cell = "".join(visit(child, depth + 1))
+                    yield cell.removesuffix("\n")
+                else:
+                    yield from visit(child, depth + 1)
+            if tag in ("p", "tr"):
                 yield "\n"
-            if tag == "tc":
-                yield "\t"
-        text = "".join(visit(node, 0)).strip()
-        if text:
+        text = "".join(visit(node, 0)).strip("\n")
+        if text.strip():
             self.out.add(text)
         self.media(name, node)
 
@@ -257,7 +267,7 @@ class Office:
     def pptx(self, name, root):
         require(local(root.tag) == "presentation")
         # Section and custom-show extensions can repeat slide IDs without
-        # relationships. Only the main, direct list defines playback order.
+        # relationships. Only the main list defines the order in the file.
         slide_list, = [e for e in root if local(e.tag) == "sldIdLst"]
         slides = (e for e in slide_list if local(e.tag) == "sldId")
         for i, slide in enumerate(slides, 1):
@@ -265,8 +275,11 @@ class Office:
             key, = [v for k, v in slide.attrib.items() if k.endswith("}id")]
             path, kind = self.links(name)[key]
             require(kind == "slide")
-            self.out.add(f"Slide {i}")
-            self.paragraphs(path, self.xml(path))
+            data = self.xml(path)
+            require(local(data.tag) == "sld")
+            hidden = data.get("show", "1").strip().lower() in ("0", "false", "off")
+            self.out.add(f"Slide {i}" + (" (hidden)" if hidden else ""))
+            self.paragraphs(path, data)
             for notes, kind in self.links(path).values():
                 if kind == "notesSlide":
                     self.out.add("Notes")

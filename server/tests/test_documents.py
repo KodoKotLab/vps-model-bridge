@@ -305,3 +305,26 @@ def test_document_name_length(gateway, path):
     reply = api.post(path, json=request(path, [part]))
     assert reply.status_code == 400 and reply.json()["error"]["code"] == "invalid_file"
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("show", ["0", "false"])
+def test_hyphens_rows_and_hidden_slides(gateway, show):
+    api, sent = gateway
+    doc = package("docx", "<document><p><t>КТ</t><noBreakHyphen/><t>2026</t></p>"
+                  "<p><t>по</t><softHyphen/><t>ле</t></p><tbl>"
+                  "<tr><tc><p><t>ID</t></p></tc><tc><p><t>Count</t></p></tc></tr>"
+                  "<tr><tc><p><t>A</t></p></tc><tc><p><t>12</t></p></tc></tr></tbl></document>")
+    slides = package("pptx", '<presentation xmlns:r="links"><sldIdLst><sldId id="1" r:id="a"/>'
+                     '<sldId id="2" r:id="b"/><sldId id="3" r:id="c"/></sldIdLst></presentation>', {
+                         "ppt/_rels/presentation.xml.rels": '<Relationships>'
+                         '<Relationship Id="a" Type="slide" Target="a.xml"/>'
+                         '<Relationship Id="b" Type="slide" Target="b.xml"/>'
+                         '<Relationship Id="c" Type="slide" Target="c.xml"/></Relationships>',
+                         "ppt/a.xml": "<sld><p><t>First</t></p></sld>",
+                         "ppt/b.xml": f'<sld show="{show}"><p><t>Second</t></p></sld>',
+                         "ppt/c.xml": '<sld show="true"><p><t>Last</t></p></sld>'})
+    content = [file(CHAT, "docx", doc), file(CHAT, "pptx", slides)]
+    assert api.post(CHAT, json=request(CHAT, content)).status_code == 200
+    word, presentation = json.loads(sent[0])["content"]
+    assert word["text"] == "КТ\u20112026\nпо\u00adле\nID\tCount\nA\t12"
+    assert presentation["text"] == "Slide 1\nFirst\nSlide 2 (hidden)\nSecond\nSlide 3\nLast"
