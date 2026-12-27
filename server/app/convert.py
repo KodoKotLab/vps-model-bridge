@@ -93,7 +93,9 @@ def pdf(raw, out):
             try:
                 w, h = page.get_size()
                 require(all(math.isfinite(x) and 0 < x <= 100_000 for x in (w, h)))
-                scale = min(3, 1440 / max(w, h))
+                # PDFium rounds dimensions up. Round the ratio down so a
+                # floating-point product just over 1440 cannot add a pixel.
+                scale = min(3, math.nextafter(1440 / max(w, h), 0.0))
                 out.add(f"Page {i + 1}")
                 layer = page.get_textpage()
                 try:
@@ -127,8 +129,22 @@ def attribute(node, key):
     return next((v for k, v in node.attrib.items() if local(k) == key), None)
 
 
+def xstring(value):
+    """SpreadsheetML encodes special UTF-16 units, including literal underscores."""
+    if "_x" not in value:
+        return value
+    # A single pass is important: _x005F_x1234_ represents the literal _x1234_.
+    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), value)
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    # Keep control codes that cannot be displayed out of the local text file.
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]",
+                  lambda m: f"\\u{ord(m[0]):04x}", text)
+
+
 def rich(node):
-    return "".join(el.text or "" for el in elements(node, "t"))
+    # Phonetic annotations (rPh) are not part of the value displayed in a cell.
+    return "".join(xstring(el.text or "") for run in node if local(run.tag) in ("r", "t")
+                   for el in elements(run, "t"))
 
 
 class Office:
@@ -266,7 +282,7 @@ class Office:
             if local(sheet.tag) != "sheet":
                 continue
             path, kind = self.links(name)[attribute(sheet, "id")]
-            self.out.add("Sheet " + sheet.attrib["name"] + " (" + sheet.get("state", "visible") + ")")
+            self.out.add("Sheet " + xstring(sheet.attrib["name"]) + " (" + sheet.get("state", "visible") + ")")
             if kind == "chartsheet":
                 self.out.add("[Chart sheet omitted]")
                 continue
@@ -287,6 +303,8 @@ class Office:
                     elif kind == "inlineStr":
                         # Writers can omit the entire is element for a blank cell.
                         value = rich(fields["is"]) if "is" in fields else ""
+                    elif kind == "str":
+                        value = xstring(value)
                     elif kind == "b" and value in ("0", "1"):
                         value = "TRUE" if value == "1" else "FALSE"
                     if "f" in fields:

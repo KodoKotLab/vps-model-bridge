@@ -21,7 +21,9 @@ MIME = {
     "xlsx": OFFICE + "spreadsheetml.sheet",
     "pptx": OFFICE + "presentationml.presentation",
     "txt": "text/plain", "md": "text/markdown", "csv": "text/csv", "tsv": "text/tab-separated-values",
-    "json": "application/json", "xml": "application/xml",
+    "json": "application/json", "xml": "application/xml", "sql": "application/sql",
+    "yaml": "application/yaml", "yml": "application/yaml", "js": "application/javascript",
+    "ts": "application/typescript", "py": "text/x-python", "html": "text/html", "css": "text/css",
 }
 TEXT = frozenset("txt md csv tsv json xml log yaml yml ini sql py js ts css html bsl".split())
 
@@ -60,7 +62,7 @@ def file_part(value):
         raise invalid()
     if mime not in (None, "application/octet-stream", MIME.get(ext)):
         if ext not in TEXT or not (mime.startswith("text/") or mime in (
-                "application/javascript", "application/yaml", "application/x-yaml")):
+                "application/javascript", "application/yaml", "application/x-yaml", "application/x-sql")):
             raise invalid()
     if len(data) > 4 * ((MAX_SIZE + 2) // 3):
         raise too_large()

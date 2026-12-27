@@ -210,7 +210,7 @@ def test_local(tmp_path):
     assert len(list(tmp_path.glob("documents-*"))) == 2
 
 
-def text_pdf():
+def text_pdf(size=b"220 70"):
     buf = io.BytesIO()
     buf.write(b"%PDF-1.4\n")
     offsets = []
@@ -218,7 +218,7 @@ def text_pdf():
     for index, obj in enumerate([
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 70] /Contents 4 0 R "
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + size + b"] /Contents 4 0 R "
         b"/Resources << /Font << /F1 5 0 R >> >> >>",
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
@@ -242,3 +242,38 @@ def test_pdf_layer(gateway):
     text, image = sent[0]
     assert "Document number 123" in text["text"] and "document.pdf" in text["text"]
     assert image["source"]["media_type"] == "image/jpeg"
+
+
+def test_spreadsheet_strings(gateway):
+    api, sent = gateway
+    book = package("xlsx", '<workbook><sheets><sheet name="Values" id="1"/></sheets></workbook>', {
+        "xl/_rels/workbook.xml.rels": '<Relationships>'
+        '<Relationship Id="1" Target="sheet.xml" Type="worksheet"/>'
+        '<Relationship Id="2" Target="strings.xml" Type="sharedStrings"/></Relationships>',
+        "xl/strings.xml": '<sst><si><t>Имя_x000D_\nФамилия</t></si>'
+        '<si><r><t>ABC</t></r><r><t>_x005F_x1234_</t></r><rPh><t>reading</t></rPh></si></sst>',
+        "xl/sheet.xml": '<worksheet><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+        '<c r="C1" t="inlineStr"><is><t>_x005F_x000A_</t></is></c>'
+        '<c r="D1" t="str"><v>_xD83D__xDC31_</v></c>'
+        '<c r="E1" t="inlineStr"><is><t>_x0000_</t></is></c></row></worksheet>'})
+    assert api.post(CHAT, json=request(CHAT, [file(CHAT, "xlsx", book)])).status_code == 200
+    assert json.loads(sent[0])["content"][0]["text"].split("\n", 1)[1] == (
+        "A1\tИмя\r\nФамилия\nB1\tABC_x1234_\nC1\t_x000A_\nD1\t🐱\nE1\t\\u0000")
+
+
+def test_pdf_rounding(gateway):
+    api, sent = gateway
+    raw = text_pdf(b"400 591")
+    assert api.post(CHAT, json=request(CHAT, [file(CHAT, "pdf", raw)])).status_code == 200
+    with Image.open(io.BytesIO(base64.b64decode(sent[0][1]["source"]["data"]))) as image:
+        assert image.size == (975, 1440)
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+@pytest.mark.parametrize("stream", [False, True])
+def test_sql_data_url(gateway, path, stream):
+    api, sent = gateway
+    part = file(path, "sql", b"SELECT 1")
+    assert part.get("file", part)["file_data"] == "data:application/sql;base64,U0VMRUNUIDE="
+    reply = api.post(path, json=request(path, [part], stream=stream))
+    assert reply.status_code == 200 and "SELECT 1" in sent[0]
