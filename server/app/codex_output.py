@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from itertools import count
 from uuid import uuid4
 
+from app.call_store import StoreError
 from app.openai_models import serialize_arguments
 
 Source = AsyncIterable[str | bytes]
@@ -26,6 +27,7 @@ _MESSAGES = {
     'invalid_tool_call': 'Invalid upstream function call.',
     'upstream_disconnected': 'Upstream stream ended prematurely.',
     'server_error': 'Invalid or failed upstream response.',
+    'ledger_unavailable': 'Cannot persist tool history.',
 }
 
 
@@ -256,8 +258,12 @@ async def events(source: Source, model: str, names: Names, *, issued=(),
         completed_events.append(dict(type='response.output_item.done', output_index=i, item=done))
     # A client may act on the first done item and disconnect immediately.
     # Register the entire validated batch before exposing any executable item.
-    if before_done is not None and before_done(final['output']) is False:
-        yield failed('invalid_tool_call')
+    try:
+        if before_done is not None and before_done(final['output']) is False:
+            yield failed('invalid_tool_call')
+            return
+    except StoreError:
+        yield failed('ledger_unavailable')
         return
     for completed in completed_events:
         yield event(**completed)

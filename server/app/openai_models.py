@@ -79,6 +79,10 @@ class Message(BaseModel):
     content: str | list[dict] | None = None
     tool_calls: list[Call] | None = None
     tool_call_id: str | None = None
+    _command_status: bool = False
+
+    def is_instruction(self):
+        return self.role in ("system", "developer") and not self._command_status
 
     @field_validator("content", mode="before")
     @classmethod

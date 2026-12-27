@@ -70,7 +70,7 @@ def test_all_routes_check_auth_before_parsing(method, path, settings):
 def test_launcher(monkeypatch, settings):
     monkeypatch.setenv("CCI_API_KEY", settings.api_key)
     monkeypatch.setenv("WEB_CONCURRENCY", "8")
-    monkeypatch.setattr(Settings, "verify", lambda cfg: None)
+    monkeypatch.setattr(Settings, "verify", lambda cfg: setattr(cfg, "workdir", settings.workdir))
     with patch("uvicorn.run") as run:
         runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"), run_name="__main__")
     assert run.call_args.args[0].state.settings.api_key == settings.api_key
@@ -110,7 +110,7 @@ def test_missing_key_with_no_console_does_not_prompt(monkeypatch, stream):
 def test_interactive_launcher_still_prompts(monkeypatch, settings):
     import run as launcher
     monkeypatch.delenv("CCI_API_KEY", raising=False)
-    monkeypatch.setattr(Settings, "verify", lambda cfg: None)
+    monkeypatch.setattr(Settings, "verify", lambda cfg: setattr(cfg, "workdir", settings.workdir))
     with patch.object(launcher, "can_prompt", return_value=True), \
             patch("getpass.getpass", return_value=settings.api_key) as prompt, patch("uvicorn.run") as run:
         launcher.main()

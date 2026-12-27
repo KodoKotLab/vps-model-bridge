@@ -43,7 +43,7 @@ class UpstreamFailure(Exception):
 def build_command(settings, req, folder):
     prompt = folder / "instructions.txt"
     catalog = folder / "tools.json"
-    system = [row.content for row in req.messages if row.role in ("system", "developer")]
+    system = [row.content for row in req.messages if row.is_instruction()]
     instructions = HISTORY
     if any(isinstance(row.content, list) for row in req.messages):
         instructions += (" Images follow their message in the order of its numbered image parts."
@@ -78,7 +78,7 @@ def transcript(req):
     lines, blocks = [], []
     number = 0
     for msg in req.messages:
-        if msg.role in ("system", "developer"):
+        if msg.is_instruction():
             continue
         row = msg.model_dump(exclude_none=True)
         images = []

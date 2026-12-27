@@ -114,6 +114,10 @@ _SESSION_GROUP = rf'(?:running|exited; poll to collect) {_SESSION_ID}(?:, ?{_SES
 _COMMAND_STATUS = re.compile(rf'<command_sessions>(?:none|{_SESSION_GROUP}(?: \| {_SESSION_GROUP})*)</command_sessions>')
 
 
+def is_status_text(value) -> bool:
+    return isinstance(value, str) and _COMMAND_STATUS.fullmatch(value.strip()) is not None
+
+
 def _command_status(item: dict) -> bool:
     if item.get('role') != 'developer':
         return False
@@ -122,7 +126,7 @@ def _command_status(item: dict) -> bool:
         if len(value) != 1 or not isinstance(value[0], dict) or value[0].get('type') != 'input_text':
             return False
         value = value[0].get('text')
-    return isinstance(value, str) and _COMMAND_STATUS.fullmatch(value.strip()) is not None
+    return is_status_text(value)
 
 
 def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None]:
@@ -179,12 +183,13 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
             # Codex can append process status after the last result. Preserve
             # the notice in the transcript and its digest, just like any other
             # developer message. It does not start a new turn.
-            if tail_result is not None and not _command_status(item):
+            notice = _command_status(item)
+            if not notice:
                 tail_result = None
             role = item.get('role')
             if role not in ('system', 'developer', 'user', 'assistant'):
                 _fail(path + '.role', 'Unsupported message role')
-            messages.append({'role': 'system' if role == 'developer' else role,
+            messages.append({'role': 'system' if role == 'developer' and not notice else role,
                              'content': _content(item.get('content'), path + '.content')})
         else:
             _fail(path + '.type', 'Unsupported input item', 'unsupported_input')
@@ -240,4 +245,7 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
         _fail('body', 'Invalid chat request fields')
     req._has_instructions = body.get('instructions') is not None
     req._tail_result = tail_result
+    # Only strictly parsed command notices retain the developer role above.
+    for msg in req.messages:
+        msg._command_status = msg.role == 'developer'
     return req, names

@@ -177,7 +177,7 @@ async def response_json(stream, ledger, transaction):
         async for event in stream:
             if event['type'] == 'response.failed':
                 code = event['response']['error']['code']
-                status = {'timeout':504, 'rate_limit_exceeded':429}.get(code,502)
+                status = {'timeout':504, 'rate_limit_exceeded':429, 'ledger_unavailable':503}.get(code,502)
                 raise OpenAIError('Upstream failed', status_code=status, type='upstream_error', code=code)
             if event['type'] in ('response.completed','response.incomplete'):
                 return TurnResponse(event['response'], ledger, transaction)

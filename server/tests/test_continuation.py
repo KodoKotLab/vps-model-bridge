@@ -1,8 +1,10 @@
 """Changing settings after completed calls should not invalidate the user's transcript."""
 import asyncio
+from contextlib import closing
 from copy import deepcopy
 import json
 import secrets
+import sqlite3
 
 from fastapi.testclient import TestClient
 import pytest
@@ -190,6 +192,206 @@ def test_command_status_keeps_batch_and_tool_requirements(scenario):
     assert disabled.status_code == 400 and disabled.json()["error"]["code"] == "unsupported_tool_choice"
     assert client.post(URL, json=data).status_code == 200
     assert len(sent) == 2
+
+
+def unpack(response, stream):
+    assert response.status_code == 200
+    if not stream:
+        return response.json()["output"]
+    events = [json.loads(row[6:]) for row in response.text.splitlines() if row.startswith("data: ")]
+    assert events[-1]["type"] == "response.completed"
+    return events[-1]["response"]["output"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_restart_pending_result_with_clarification(scenario, stream, parallel):
+    client, issue, sent = scenario
+    tools = [TOOL, TOOL | {"name": "other"}] if parallel else [TOOL]
+    data = issue(finish=False, tools=tools)
+    data["input"].extend([STATUS, {"role": "user", "content": "first clarification"},
+                          STATUS | {"content": "<command_sessions>none</command_sessions>"},
+                          {"role": "user", "content": "ask"}])
+    data["stream"] = stream
+    settings = client.app.state.settings
+    with TestClient(create_app(settings), headers=client.headers) as restarted:
+        for patch in ({"tools": []}, {"tool_choice": "none"}, {"model": "opus"}, {"instructions": "changed"}):
+            assert restarted.post(URL, json=data | patch).status_code == 400
+        if parallel:
+            missing = deepcopy(data)
+            del missing["input"][-5]
+            assert restarted.post(URL, json=missing).status_code == 400
+        new_calls = unpack(restarted.post(URL, json=data), stream)
+        assert len(new_calls) == len(tools)
+        assert sent[-1].messages[-1].content == "ask"
+    with TestClient(create_app(settings), headers=client.headers) as again:
+        for patch in ([], [STATUS]):
+            replay = again.post(URL, json=data | {"input": [*data["input"], *patch]})
+            assert replay.status_code == 400 and replay.json()["error"]["code"] == "duplicate_call_id"
+        changed = deepcopy(data)
+        changed["input"][-3]["content"] = "changed"
+        assert again.post(URL, json=changed).status_code == 400
+        data["input"].extend(new_calls)
+        data["input"].extend({"type": "function_call_output", "call_id": c["call_id"], "output": "done"}
+                             for c in new_calls)
+        answer = unpack(again.post(URL, json=data), stream)
+        assert answer[0]["type"] == "message"
+    with TestClient(create_app(settings), headers=client.headers) as last:
+        data["input"].extend([*answer, {"role": "user", "content": "next"}])
+        assert last.post(URL, json=data | {"model": "opus", "tools": []}).status_code == 200
+    assert len(sent) == 4
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_plain_user_message_after_batch(scenario, stream):
+    client, issue, sent = scenario
+    data = issue(finish=False) | {"stream": stream}
+    last = {"role": "user", "content": [{"type": "input_text", "text": "continue here"}]}
+    data["input"].append(last)
+    answer = unpack(client.post(URL, json=data), stream)
+    assert [m.role for m in sent[-1].messages[-2:]] == ["tool", "user"]
+    assert client.post(URL, json=data).status_code == 400
+    data["input"].extend([*answer, last])
+    assert client.post(URL, json=data).status_code == 200
+
+
+def test_status_is_chronological_not_an_instruction(scenario, tmp_path):
+    client, issue, sent = scenario
+    data = issue(finish=False)
+    data["input"].extend([STATUS, {"role": "user", "content": "ask"}])
+    call, = unpack(client.post(URL, json=data), False)
+    last = "<command_sessions>none</command_sessions>"
+    data["input"].extend([call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"},
+                          STATUS | {"content": last}])
+    assert client.post(URL, json=data).status_code == 200
+    req = sent[-1]
+    cli.build_command(client.app.state.settings, req, tmp_path)
+    prompt = (tmp_path / "instructions.txt").read_text("utf-8")
+    assert "first" in prompt and "<command_sessions>" not in prompt
+    lines = json.loads(cli.transcript(req))["message"]["content"].splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert [r["role"] for r in rows] == ["user", "assistant", "tool", "developer", "user",
+                                         "assistant", "tool", "developer"]
+    assert [rows[i]["content"] for i in (3, 7)] == [NOTICE, last]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_unwritable_journal_stops_turn_before_done(scenario, stream):
+    client, issue, sent = scenario
+    data = issue(finish=False)
+    data["input"].append({"role": "user", "content": "ask"})
+    db = client.app.state.settings.workdir / "calls.sqlite3"
+    ledger = client.app.state.codex_calls
+    original = ledger.calls.copy()
+    with closing(sqlite3.connect(db)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        failure = client.post(URL, json=data | {"stream": stream})
+        if stream:
+            frames = [json.loads(row[6:]) for row in failure.text.splitlines() if row.startswith("data: ")]
+            assert frames[-1]["type"] == "response.failed"
+            assert frames[-1]["response"]["error"]["code"] == "ledger_unavailable"
+            assert not any(e["type"].endswith(".done") for e in frames)
+        else:
+            assert failure.status_code == 503
+            assert failure.json()["error"]["code"] == "ledger_unavailable"
+    assert ledger.calls == original and not ledger.claimed and not ledger._active
+    assert create_app(client.app.state.settings).state.codex_calls.calls == original
+    assert client.post(URL, json=data).status_code == 200
+
+
+def test_restart_preserves_lru_and_removes_whole_batches(scenario):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    ledger.limit = 4
+    old = issue()
+    pair = issue(tools=[TOOL, TOOL | {"name": "other"}])
+    issue()
+    assert client.post(URL, json=old).status_code == 200
+    ledger = create_app(client.app.state.settings).state.codex_calls
+    assert list(ledger.calls) == list(client.app.state.codex_calls.calls)
+    ledger.limit = 4
+    client.app.state.codex_calls = ledger
+    issue()
+    restored = create_app(client.app.state.settings).state.codex_calls
+    assert list(restored.calls) == list(ledger.calls) and len(restored.calls) == 3
+    assert old["input"][1]["call_id"] in restored.calls
+    assert all(c["call_id"] not in restored.calls for c in pair["input"][1:3])
+
+
+def test_journal_contains_no_transcript_and_rejects_stale_writer(scenario):
+    client, issue, _ = scenario
+    data = issue(finish=False)
+    marker = secrets.token_hex(18)
+    data["input"][-1]["output"] = "output-" + marker
+    data["input"].append({"role": "user", "content": "clarification-" + marker})
+    settings = client.app.state.settings
+    with TestClient(create_app(settings), headers=client.headers) as second:
+        assert client.post(URL, json=data).status_code == 200
+        assert second.post(URL, json=data).status_code == 503
+    raw = (settings.workdir / "calls.sqlite3").read_bytes()
+    assert marker.encode() not in raw and settings.api_key.encode() not in raw
+    assert create_app(settings).state.codex_calls.calls == client.app.state.codex_calls.calls
+
+
+def test_unreadable_journal_never_resets_silently(tmp_path):
+    db = tmp_path / "calls.sqlite3"
+    db.write_bytes(b"not a database")
+    with pytest.raises(ValueError, match="Cannot load Responses journal"):
+        create_app(Settings(api_key=secrets.token_urlsafe(32), workdir=tmp_path))
+    assert db.read_bytes() == b"not a database"
+
+
+@pytest.mark.parametrize("with_user", [False, True])
+def test_restarted_history_keeps_ordered_notices(scenario, with_user):
+    client, issue, _ = scenario
+    data = issue(finish=False)
+    suffix = [STATUS, STATUS | {"content": "<command_sessions>none</command_sessions>"}]
+    if with_user:
+        suffix.insert(1, {"role": "user", "content": "clarification"})
+    original = list(data["input"])
+    data["input"].extend(suffix)
+    answer = unpack(client.post(URL, json=data), False)
+    more = [*answer, {"role": "user", "content": "continue"}]
+    with TestClient(create_app(client.app.state.settings), headers=client.headers) as restarted:
+        for altered in (suffix[1:], suffix[:-1], list(reversed(suffix)), []):
+            assert restarted.post(URL, json=data | {"input": original + altered + more}).status_code == 400
+        for empty in ("", "  ", []):
+            items = data["input"] + [{"role": "user", "content": empty}]
+            assert restarted.post(URL, json=data | {"input": items}).status_code == 400
+        assert restarted.post(URL, json=data | {"input": data["input"] + more}).status_code == 200
+
+
+def test_empty_file_is_not_a_new_journal(tmp_path):
+    path = tmp_path / "calls.sqlite3"
+    path.touch()
+    with pytest.raises(ValueError, match="Cannot load Responses journal"):
+        create_app(Settings(api_key=secrets.token_urlsafe(32), workdir=tmp_path))
+    assert path.read_bytes() == b""
+
+
+def test_clarification_may_quote_a_command_notice(scenario):
+    client, issue, sent = scenario
+    data = issue(finish=False)
+    question = NOTICE + " What does this mean?"
+    data["input"].append({"role": "user", "content": question})
+    assert client.post(URL, json=data).status_code == 200
+    assert sent[-1].messages[-1].content == question
+    assert sent[-1].messages[-1].role == "user"
+
+
+@pytest.mark.parametrize("index", [1, 3])
+def test_parallel_order_bound_after_first_confirmation(scenario, index):
+    client, issue, _ = scenario
+    data = issue(finish=False, tools=[TOOL, TOOL | {"name": "other"}])
+    data["input"].extend([{"role": "user", "content": "continue"}, STATUS])
+    answer = unpack(client.post(URL, json=data), False)
+    data["input"].extend([*answer, {"role": "user", "content": "next"}])
+    with TestClient(create_app(client.app.state.settings), headers=client.headers) as restarted:
+        reordered = deepcopy(data)
+        rows = reordered["input"]
+        rows[index], rows[index + 1] = rows[index + 1], rows[index]
+        assert restarted.post(URL, json=reordered).status_code == 400
+        assert restarted.post(URL, json=data).status_code == 200
 
 
 def test_unissued_historical_call_fails(scenario):
