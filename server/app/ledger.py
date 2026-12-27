@@ -59,7 +59,7 @@ class CallLedger:
         prefix = digest("responses-history-v1")
         updates = {}
         history = []
-        for index, msg in enumerate(req.messages[leading:], start=leading):
+        for msg in req.messages[leading:]:
             batch = frozenset(c.id for c in msg.tool_calls or ())
             for call in msg.tool_calls or ():
                 history.append(call.id)
@@ -75,15 +75,15 @@ class CallLedger:
                 record = self.calls[key]  # The parser already paired all calls and results.
                 signature = digest(msg.content)
                 if record.result is not None:
-                    if record.result != signature or index == len(req.messages) - 1:
+                    if record.result != signature or key == req._tail_result:
                         reject("Tool result already submitted", "duplicate_call_id")
                 else:
                     updates[key] = Record(record.signature, record.batch, record.context, signature)
             prefix = digest(prefix, msg.model_dump(exclude_none=True))
 
-        if req.messages[-1].role == "tool" and not req.tools:
+        if req._tail_result is not None and not req.tools:
             raise OpenAIError("Repeat tool declarations", code="missing_tools", param="tools")
-        if updates and (req.messages[-1].role != "tool" or set(updates) != next(iter(updates.values())).batch):
+        if updates and (req._tail_result not in updates or set(updates) != next(iter(updates.values())).batch):
             reject("Expected one complete pending batch")
         transaction = Turn(prefix, definitions, updates, tuple(history))
         self._active[transaction] = transaction.history

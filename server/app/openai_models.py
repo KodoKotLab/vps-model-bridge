@@ -108,6 +108,8 @@ class ChatCompletionRequest(BaseModel):
     include_usage: bool = False
     # True only for a trusted conversion of top-level Responses instructions.
     _has_instructions: bool = False
+    # Set by the Responses parser only. A raw Chat field cannot set this.
+    _tail_result: str | None = None
 
     @model_validator(mode="after")
     def check_history(self):

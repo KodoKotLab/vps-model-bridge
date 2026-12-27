@@ -109,13 +109,30 @@ def _invalid_constant(_):
     raise ValueError('Non-JSON numeric literal')
 
 
-def _history(items, names: ToolNames, completed) -> list[dict]:
+_SESSION_ID = r'[0-9]+(?: \(in use\))?'
+_SESSION_GROUP = rf'(?:running|exited; poll to collect) {_SESSION_ID}(?:, ?{_SESSION_ID})*'
+_COMMAND_STATUS = re.compile(rf'<command_sessions>(?:none|{_SESSION_GROUP}(?: \| {_SESSION_GROUP})*)</command_sessions>')
+
+
+def _command_status(item: dict) -> bool:
+    if item.get('role') != 'developer':
+        return False
+    value = item.get('content')
+    if isinstance(value, list):
+        if len(value) != 1 or not isinstance(value[0], dict) or value[0].get('type') != 'input_text':
+            return False
+        value = value[0].get('text')
+    return isinstance(value, str) and _COMMAND_STATUS.fullmatch(value.strip()) is not None
+
+
+def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None]:
     if isinstance(items, str):
         items = [{'role': 'user', 'content': items}]
     if not isinstance(items, list):
         _fail('input', 'A string or complete input history is required')
     messages = []
     seen, pending = set(), set()
+    tail_result = None
     for i, item in enumerate(items):
         path = f'input[{i}]'
         if not isinstance(item, dict):
@@ -128,6 +145,7 @@ def _history(items, names: ToolNames, completed) -> list[dict]:
             if cid not in pending:
                 _fail(path + '.call_id', 'Unmatched or repeated function result', 'invalid_tool_call_id')
             pending.remove(cid)
+            tail_result = cid
             messages.append({'role': 'tool', 'tool_call_id': cid,
                              'content': _content(item.get('output'), path + '.output')})
         elif kind == 'function_call':
@@ -158,6 +176,11 @@ def _history(items, names: ToolNames, completed) -> list[dict]:
         elif kind == 'message':
             if pending:
                 _fail(path, 'Missing function result', 'missing_tool_output')
+            # Codex can append process status after the last result. Preserve
+            # the notice in the transcript and its digest, just like any other
+            # developer message. It does not start a new turn.
+            if tail_result is not None and not _command_status(item):
+                tail_result = None
             role = item.get('role')
             if role not in ('system', 'developer', 'user', 'assistant'):
                 _fail(path + '.role', 'Unsupported message role')
@@ -169,7 +192,7 @@ def _history(items, names: ToolNames, completed) -> list[dict]:
         _fail('input', 'Missing function result', 'missing_tool_output')
     if not any(m['role'] == 'user' for m in messages):
         _fail('input', 'A full history with a user message is required')
-    return messages
+    return messages, tail_result
 
 
 def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionRequest, ToolNames]:
@@ -198,13 +221,13 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
     parallel = body.get('parallel_tool_calls', True)
     if not isinstance(parallel, bool) or (not parallel and tools and choice != 'none'):
         _fail('parallel_tool_calls', 'Serial-only tool calls are not supported', 'unsupported_parameter')
-    messages = _history(body.get('input'), names, completed)
+    messages, tail_result = _history(body.get('input'), names, completed)
     if body.get('instructions') is not None:
         if not isinstance(body['instructions'], str):
             _fail('instructions', 'Expected text')
         messages.insert(0, {'role': 'system', 'content': body['instructions']})
     if choice == 'none':
-        if messages[-1]['role'] == 'tool':
+        if tail_result is not None:
             _fail('tool_choice', 'Cannot disable tools during a pending call', 'unsupported_tool_choice')
         tools, names = [], {}
     # Deliberately allowlist fields: workdir, metadata and client secrets never
@@ -216,4 +239,5 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
     except ValidationError:
         _fail('body', 'Invalid chat request fields')
     req._has_instructions = body.get('instructions') is not None
+    req._tail_result = tail_result
     return req, names

@@ -118,6 +118,80 @@ def test_pending_calls_remain_bound_and_single_use(scenario, wrong):
     assert len(sent) == 2
 
 
+NOTICE = "<command_sessions>running 101 | exited; poll to collect 102 (in use)</command_sessions>"
+STATUS = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": NOTICE}]}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("count", [1, 14])
+def test_command_status_after_complete_batch(scenario, stream, count):
+    client, issue, sent = scenario
+    tools = [TOOL | {"name": f"echo_{i}"} for i in range(count)]
+    data = issue(finish=False, tools=tools)
+    data["input"].append(STATUS)
+    result = client.post(URL, json=data | {"stream": stream})
+    assert result.status_code == 200 and "completed" in result.text
+    assert sent[-1].messages[-1].content == NOTICE
+    assert sum(m.role == "tool" for m in sent[-1].messages) == count
+    retry = client.post(URL, json=data)
+    assert retry.status_code == 400 and retry.json()["error"]["code"] == "duplicate_call_id"
+    assert len(sent) == 2
+
+
+@pytest.mark.parametrize("value", ["running 10, 11", "exited; poll to collect 42", "none"])
+def test_command_status_as_text(scenario, value):
+    client, issue, _ = scenario
+    data = issue(finish=False)
+    data["input"].append(STATUS | {"content": f"<command_sessions>{value}</command_sessions>"})
+    assert client.post(URL, json=data).status_code == 200
+
+
+def test_command_status_stays_in_history(scenario):
+    client, issue, sent = scenario
+    data = issue(finish=False)
+    data["input"].extend([STATUS, {"type": "reasoning"},
+                          STATUS | {"content": "<command_sessions>none</command_sessions>"}])
+    done = client.post(URL, json=data)
+    assert done.status_code == 200
+    data["input"].extend([*done.json()["output"], {"role": "user", "content": "ask"}])
+    call, = client.post(URL, json=data).json()["output"]
+    data["input"].extend([call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}])
+    changed = deepcopy(data)
+    changed["input"][3]["content"] = "<command_sessions>running 103</command_sessions>"
+    assert client.post(URL, json=changed).status_code == 400
+    assert client.post(URL, json=data).status_code == 200
+    assert len(sent) == 4
+
+
+@pytest.mark.parametrize("after", [
+    STATUS | {"role": "user"}, STATUS | {"role": "assistant"}, STATUS | {"role": "system"},
+    STATUS | {"content": "new instructions"}, STATUS | {"content": NOTICE + " extra"},
+    STATUS | {"content": "<command_sessions>extra instructions</command_sessions>"},
+    STATUS | {"content": NOTICE + NOTICE}, STATUS | {"content": STATUS["content"] * 2},
+])
+def test_pending_batch_cannot_end_with_other_messages(scenario, after):
+    client, issue, sent = scenario
+    data = issue(finish=False)
+    data["input"].extend([after, STATUS])
+    assert client.post(URL, json=data).status_code == 400
+    assert len(sent) == 1
+
+
+def test_command_status_keeps_batch_and_tool_requirements(scenario):
+    client, issue, sent = scenario
+    data = issue(finish=False, tools=[TOOL, TOOL | {"name": "other"}])
+    items = data["input"]
+    for invalid in [items[:-1] + [STATUS], items[:-1] + [STATUS, items[-1]], items + [items[-1], STATUS]]:
+        assert client.post(URL, json=data | {"input": invalid}).status_code == 400
+    data["input"].append(STATUS)
+    for patch in ({"tools": []}, {"instructions": "changed"}, {"model": "opus"}):
+        assert client.post(URL, json=data | patch).status_code == 400
+    disabled = client.post(URL, json=data | {"tool_choice": "none"})
+    assert disabled.status_code == 400 and disabled.json()["error"]["code"] == "unsupported_tool_choice"
+    assert client.post(URL, json=data).status_code == 200
+    assert len(sent) == 2
+
+
 def test_unissued_historical_call_fails(scenario):
     client, issue, sent = scenario
     data = issue()
