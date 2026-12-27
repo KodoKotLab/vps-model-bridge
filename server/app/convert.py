@@ -228,6 +228,10 @@ class Office:
         def visit(el, depth):
             bound(depth < 96)
             tag = local(el.tag)
+            # Word and PowerPoint also use tab elements in paragraph properties.
+            # Formatting properties contain no displayed paragraph text.
+            if tag in ("pPr", "rPr", "tabs", "tabLst"):
+                return
             if tag == "t":
                 yield el.text or ""
             elif tag in ("tab", "ptab", "br", "cr"):

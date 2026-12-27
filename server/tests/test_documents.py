@@ -328,3 +328,29 @@ def test_hyphens_rows_and_hidden_slides(gateway, show):
     word, presentation = json.loads(sent[0])["content"]
     assert word["text"] == "КТ\u20112026\nпо\u00adле\nID\tCount\nA\t12"
     assert presentation["text"] == "Slide 1\nFirst\nSlide 2 (hidden)\nSecond\nSlide 3\nLast"
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_office_tab_stops_do_not_insert_text(gateway, path):
+    api, sent = gateway
+    doc = package("docx", '<w:document xmlns:w="urn:word"><w:body>'
+                  '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="2880"/>'
+                  '<w:tab w:val="left" w:pos="5760"/></w:tabs></w:pPr>'
+                  '<w:r><w:t>Цена</w:t><w:tab/><w:t>100</w:t></w:r></w:p>'
+                  '<w:p><w:r><w:tab/><w:t>Итого</w:t><w:ptab/><w:t>100</w:t></w:r></w:p>'
+                  '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>АБ-8</w:t></w:r></w:p></w:tc>'
+                  '<w:tc><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="1440"/></w:tabs></w:pPr>'
+                  '<w:r><w:t>250</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>')
+    slides = package("pptx", '<presentation xmlns:r="links"><sldIdLst><sldId id="1" r:id="a"/>'
+                     '</sldIdLst></presentation>', {
+                         "ppt/_rels/presentation.xml.rels": '<Relationships>'
+                         '<Relationship Id="a" Type="slide" Target="a.xml"/></Relationships>',
+                         "ppt/a.xml": '<sld xmlns:a="urn:drawing"><a:tbl><a:tr>'
+                         '<a:tc><a:p><a:r><a:t>АБ-8</a:t></a:r></a:p></a:tc>'
+                         '<a:tc><a:p><a:pPr><a:tabLst><a:tab pos="457200" algn="r"/></a:tabLst>'
+                         '</a:pPr><a:r><a:t>250</a:t></a:r></a:p></a:tc></a:tr></a:tbl></sld>'})
+    content = [file(path, "docx", doc), file(path, "pptx", slides)]
+    assert api.post(path, json=request(path, content)).status_code == 200
+    word, presentation = json.loads(sent[0])["content"]
+    assert word["text"] == "Цена\t100\n\tИтого\t100\nАБ-8\t250"
+    assert presentation["text"] == "Slide 1\nАБ-8\t250"
