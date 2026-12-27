@@ -130,6 +130,37 @@ def call_item(call):
             "function": {"name": call.name, "arguments": call.arguments}}
 
 
+def fits_body(payload):
+    """Count compact UTF-8 bytes of the exact follow-up, including client options."""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    remaining = BODY_LIMIT
+    try:
+        for part in encoder.iterencode(payload):
+            remaining -= len(part.encode("utf-8"))
+            if remaining < 0:
+                return False
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def assistant_message(body, text, calls):
+    message = {"role": "assistant", "content": "".join(text)}
+    if not calls:
+        return message
+    if not message["content"]:
+        message["content"] = None
+    message["tool_calls"] = calls
+    # Responses has a different transcript and checks its own converted items.
+    if body is not None:
+        results = [{"role": "tool", "tool_call_id": c["id"], "content": ""} for c in calls]
+        history = [*body["messages"], message, *results]
+        if not fits_body(body | {"messages": history}):
+            raise OpenAIError("Tool results would exceed the request limit", status_code=502,
+                              code="invalid_tool_call", type="upstream_error")
+    return message
+
+
 def envelope(req, stream):
     return {"id": "chatcmpl-" + uuid4().hex, "created": int(time.time()),
             "object": "chat.completion.chunk" if stream else "chat.completion",
@@ -176,23 +207,29 @@ def sse(data):
     return "data: " + json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n\n"
 
 
-async def stream(settings, req):
+async def stream(settings, req, body=None):
     header = envelope(req, True)
 
     def chunk(delta, reason=None):
         return sse({**header, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
 
     yield chunk({"role": "assistant"})
-    calls = 0
+    text, calls = [], []
     try:
         async with aclosing(output(settings, req)) as source:
             async for event in source:
                 if isinstance(event, str):
+                    if body is not None and req.tools:
+                        text.append(event)
                     yield chunk({"content": event})
                 elif isinstance(event, cli.ToolCall):
-                    yield chunk({"tool_calls": [{"index": calls, **call_item(event)}]})
-                    calls += 1
+                    calls.append(call_item(event))
                 elif isinstance(event, cli.End):
+                    # Validate the entire batch before exposing the first action.
+                    if calls:
+                        assistant_message(body, text, calls)
+                    for index, call in enumerate(calls):
+                        yield chunk({"tool_calls": [{"index": index, **call}]})
                     yield chunk({}, event.reason)
                     if req.include_usage:
                         yield sse({**header, "choices": [], "usage": event.usage})
@@ -201,14 +238,14 @@ async def stream(settings, req):
     yield "data: [DONE]\n\n"
 
 
-async def chat_completions(req, request):
+async def chat_completions(req, request, *, body=None):
     settings = request.app.state.settings
     if req.stream:
-        return EventStream(stream(settings, req))
-    return await collect_json(request, chat_json, settings, req)
+        return EventStream(stream(settings, req, body))
+    return await collect_json(request, chat_json, settings, req, body)
 
 
-async def chat_json(settings, req):
+async def chat_json(settings, req, body=None):
     text, calls = [], []
     async with aclosing(output(settings, req)) as source:
         async for part in source:
@@ -217,9 +254,7 @@ async def chat_json(settings, req):
             elif isinstance(part, cli.ToolCall):
                 calls.append(call_item(part))
             elif isinstance(part, cli.End):
-                message = {"role": "assistant", "content": "".join(text) or None}
-                if calls:
-                    message["tool_calls"] = calls
+                message = assistant_message(body, text, calls)
                 return JSONResponse({
                     **envelope(req, False),
                     "choices": [{"index": 0, "message": message, "finish_reason": part.reason}],
@@ -233,4 +268,4 @@ async def chat(request: Request):
     body = await read_body(request)
     if body is None:
         return Disconnected(status_code=499)
-    return await chat_completions(parse(body, request.app.state.settings), request)
+    return await chat_completions(parse(body, request.app.state.settings), request, body=body)

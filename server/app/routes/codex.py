@@ -94,13 +94,7 @@ def continuation_fits(body, output):
     if isinstance(history, str):
         history = [dict(role='user', content=history)]
     followup = dict(body, input=[*history, *output, *results])
-    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-    remaining = chat.BODY_LIMIT
-    for part in encoder.iterencode(followup):
-        remaining -= len(part.encode('utf-8'))
-        if remaining < 0:
-            return False
-    return True
+    return chat.fits_body(followup)
 
 
 class TurnResponse(JSONResponse):

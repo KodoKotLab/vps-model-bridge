@@ -140,6 +140,7 @@ def usage_of(result):
 async def generate(settings, req):
     names = {PREFIX + t.function.name: t.function.name for t in req.tools or ()}
     pending, full_text = [], []
+    seen_tool_ids = set()
     streamed = []
     limit_error = False
     result = None
@@ -176,6 +177,15 @@ async def generate(settings, req):
                     if block["type"] == "text":
                         full_text.append(block["text"])
                     if block["type"] == "tool_use":
+                        # Never turn a repeated CLI event into another executable
+                        # action. Without an ID, identical arguments alone are
+                        # insufficient evidence of a duplicate.
+                        if "id" in block:
+                            source_id = block["id"]
+                            if (not isinstance(source_id, str) or not source_id.strip()
+                                    or source_id in seen_tool_ids):
+                                raise UpstreamFailure("invalid_tool_call")
+                            seen_tool_ids.add(source_id)
                         name = names.get(block["name"])
                         if not name:
                             raise UpstreamFailure("invalid_tool_call")

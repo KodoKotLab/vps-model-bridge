@@ -370,7 +370,7 @@ def test_cli_final_text(api, monkeypatch, stream, responses, case):
         choice = data["choices"][0]
         assert choice["finish_reason"] == ("length" if case == "limit" else "stop")
         if not stream:
-            assert (choice["message"]["content"] or "") == expected
+            assert choice["message"]["content"] == expected
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -698,6 +698,106 @@ def test_tool_argument_unicode(api, monkeypatch, responses, stream, args):
         assert "response.failed" in response.text and "response.completed" not in response.text
     else:
         assert '"error"' in response.text and response.text.endswith("data: [DONE]\n\n")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses", [False, True])
+@pytest.mark.parametrize("second", ["first", "different", "changed_args"])
+def test_cli_call_identity_per_turn(api, monkeypatch, stream, responses, second):
+    async def frames(*args):
+        block = {"type": "tool_use", "name": cli.PREFIX + "echo", "id": "first", "input": {}}
+        other = block | ({"input": {"n": 2}} if second == "changed_args" else {"id": second})
+        for item in (block, other):
+            yield json.dumps({"type": "assistant", "message": {"content": [item]}})
+        yield json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True})
+        yield 1
+
+    monkeypatch.setattr(cli, "lines", frames)
+    tool = {"name": "echo"}
+    if responses:
+        path = "/v1/responses"
+        body = {"input": "ask", "model": "sonnet", "tools": [{"type": "function", **tool}]}
+    else:
+        path = CHAT
+        body = BODY | {"tools": [{"type": "function", "function": tool}]}
+    for _ in range(2):  # CLI identifiers can recur in a separate turn.
+        r = api.post(path, json=body | {"stream": stream})
+        if second == "different":
+            assert r.status_code == 200 and "invalid_tool_call" not in r.text
+            if stream:
+                rows = [json.loads(row[6:]) for row in r.text.splitlines() if row.startswith("data: {")]
+                calls = rows[-1]["response"]["output"] if responses else [
+                    call for row in rows for call in row["choices"][0]["delta"].get("tool_calls", [])]
+            else:
+                calls = r.json()["output"] if responses else r.json()["choices"][0]["message"]["tool_calls"]
+            assert len(calls) == len({c["call_id" if responses else "id"] for c in calls}) == 2
+        else:
+            assert r.status_code == (200 if stream else 502) and "invalid_tool_call" in r.text
+            assert '"tool_calls"' not in r.text and "response.output_item.done" not in r.text
+            assert not api.app.state.codex_calls.calls and not api.app.state.codex_calls.claimed
+
+
+def test_replay_after_empty_length_reply(api, monkeypatch):
+    async def frames(settings, req):
+        if len(req.messages) == 1:
+            yield json.dumps({"type": "result", "subtype": "success", "stop_reason": "max_tokens", "result": ""})
+        else:
+            yield json.dumps({"type": "result", "subtype": "success", "result": "ok"})
+
+    monkeypatch.setattr(cli, "lines", frames)
+    choice = api.post(CHAT, json=BODY).json()["choices"][0]
+    assert choice["finish_reason"] == "length"
+    history = [*BODY["messages"], choice["message"], {"role": "user", "content": "next"}]
+    reply = api.post(CHAT, json=BODY | {"messages": history})
+    assert reply.status_code == 200 and reply.json()["choices"][0]["message"]["content"] == "ok"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("text", ["", "Кот 🐈"])
+def test_chat_call_batch_must_fit_replay(api, monkeypatch, stream, text):
+    async def frames(settings, req):
+        if req.messages[-1].role == "tool":
+            yield json.dumps({"type": "result", "subtype": "success", "result": "ok"})
+            return
+        blocks = [{"type": "tool_use", "id": key, "name": cli.PREFIX + "echo",
+                   "input": {"data": "🐈"}} for key in ("first", "second")]
+        if text:
+            blocks.insert(0, {"type": "text", "text": text})
+        yield json.dumps({"type": "assistant", "message": {"content": blocks}})
+        yield json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True})
+        yield 1
+
+    def compact(data):
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def calls_from(reply):
+        assert reply.status_code == 200 and "invalid_tool_call" not in reply.text
+        if not stream:
+            return reply.json()["choices"][0]["message"]
+        rows = [json.loads(row[6:]) for row in reply.text.splitlines() if row.startswith("data: {")]
+        calls = [call for row in rows for call in row["choices"][0]["delta"].get("tool_calls", [])]
+        for i, call in enumerate(calls):
+            assert call.pop("index") == i
+        return {"role": "assistant", "content": text or None, "tool_calls": calls}
+
+    monkeypatch.setattr(cli, "lines", frames)
+    body = BODY | {"stream": stream, "metadata": {"keep": "Данные"},
+                   "tools": [{"type": "function", "function": {"name": "echo"}}]}
+    raw = compact(body)
+    message = calls_from(api.post(CHAT, content=raw))
+    assert message["content"] == (text or None) and len(message["tool_calls"]) == 2
+    results = [{"role": "tool", "tool_call_id": c["id"], "content": ""} for c in message["tool_calls"]]
+    replay = compact(body | {"messages": [*body["messages"], message, *results]})
+    monkeypatch.setattr(chat, "BODY_LIMIT", len(replay) - 1)
+    denied = api.post(CHAT, content=raw)
+    assert denied.status_code == (200 if stream else 502) and "invalid_tool_call" in denied.text
+    assert '"tool_calls"' not in denied.text
+    if stream:
+        assert denied.text.endswith("data: [DONE]\n\n")
+    monkeypatch.setattr(chat, "BODY_LIMIT", len(replay))
+    assert len(calls_from(api.post(CHAT, content=raw))["tool_calls"]) == 2
+    reply = api.post(CHAT, content=replay)
+    assert reply.status_code == 200 and '"ok"' in reply.text
 
 
 @pytest.mark.parametrize("frames", [
