@@ -88,7 +88,7 @@ class Message(BaseModel):
     @model_validator(mode="after")
     def check_role(self):
         if isinstance(self.content, list) and self.role not in ("user", "tool"):
-            raise ValueError("Images require user input or a tool result")
+            raise ValueError("Attachments require user input or a tool result")
         if self.tool_calls and self.role != "assistant":
             raise ValueError("Only assistants issue calls")
         if (self.role == "tool") != bool(self.tool_call_id):

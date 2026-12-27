@@ -7,6 +7,7 @@ import warnings
 import anyio
 from PIL import Image
 
+from app import documents
 from app.errors import OpenAIError
 
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
@@ -49,6 +50,10 @@ def chat_parts(parts):
             raise ValueError("Invalid content")
         if part.get("type") == "text" and isinstance(part.get("text"), str):
             values.append({"type": "text", "text": part["text"]})
+        elif part.get("type") == "file":
+            if set(part) != {"type", "file"}:
+                raise documents.invalid()
+            values.append(documents.file_part(part["file"]))
         elif part.get("type") == "image_url":
             image = part.get("image_url")
             if not isinstance(image, dict) or set(image) - {"url", "detail"}:
@@ -150,12 +155,27 @@ def _validate(sources):
         remaining -= _check(source, remaining)
 
 
-async def validate_images(req, limiter):
-    sources = [part["source"] for row in req.messages if isinstance(row.content, list)
-               for part in row.content if part["type"] == "image"]
+def prepare(rows):
+    files = [part for row in rows for part in row if part["type"] == "file"]
+    expanded = iter(documents.expand(files))
+    ready = []
+    sources = []
+    for row in rows:
+        result = []
+        for part in row:
+            result.extend(next(expanded) if part["type"] == "file" else [part])
+        sources.extend(part["source"] for part in result if part["type"] == "image")
+        ready.append(result)
     if len(sources) > MAX_IMAGES:
         raise too_large()
-    if sources:
-        # Avoid blocking the ASGI loop or decoding several large frames at once.
+    _validate(sources)
+    return ready
+
+
+async def validate_attachments(req, limiter):
+    rows = [msg for msg in req.messages if isinstance(msg.content, list)]
+    if rows:
         async with limiter:
-            await anyio.to_thread.run_sync(_validate, sources)
+            ready = await anyio.to_thread.run_sync(prepare, [msg.content for msg in rows])
+            for row, content in zip(rows, ready, strict=True):
+                row.content = content

@@ -269,5 +269,5 @@ async def chat(request: Request):
     if body is None:
         return Disconnected(status_code=499)
     req = parse(body, request.app.state.settings)
-    await images.validate_images(req, request.app.state.image_limiter)
+    await images.validate_attachments(req, request.app.state.image_limiter)
     return await chat_completions(req, request, body=body)

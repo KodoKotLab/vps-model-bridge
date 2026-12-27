@@ -29,6 +29,9 @@ def _content(value, path: str) -> str | list[dict]:
         _fail(path, 'Expected text or an array of text parts')
     parts = []
     for i, part in enumerate(value):
+        if isinstance(part, dict) and part.get('type') == 'input_file':
+            parts.append({'type': 'file', 'file': {k: v for k, v in part.items() if k != 'type'}})
+            continue
         if isinstance(part, dict) and part.get('type') == 'input_image':
             if part.get('file_id') is not None or not isinstance(part.get('image_url'), str):
                 _fail(f'{path}[{i}]', 'Use inline data for images', 'invalid_image')
@@ -37,7 +40,7 @@ def _content(value, path: str) -> str | list[dict]:
             continue
         if (not isinstance(part, dict) or part.get('type') not in ('input_text', 'output_text')
                 or not isinstance(part.get('text'), str)):
-            _fail(f'{path}[{i}]', 'Expected text or an inline input_image', 'unsupported_content')
+            _fail(f'{path}[{i}]', 'Expected text, inline input_file or input_image', 'unsupported_content')
         parts.append({'type': 'text', 'text': part['text']})
     return parts
 

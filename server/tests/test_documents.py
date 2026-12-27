@@ -1,0 +1,239 @@
+"""Synthetic files only. Exercise the same worker as the local preparer."""
+import base64
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+from PIL import Image
+import pytest
+
+from app import documents
+from app.convert import MAIN
+from test_images import gateway, CHAT, RESPONSES, picture, parts
+
+
+def package(ext, main, extra=None, mime=None):
+    path, kind = MAIN[ext]
+    mime = mime or documents.OFFICE + kind + ".main+xml"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", f'<Types><Override PartName="/{path}" ContentType="{mime}"/></Types>')
+        z.writestr(path, main)
+        for name, value in (extra or {}).items():
+            z.writestr(name, value)
+    return buf.getvalue()
+
+
+def scan(pages=1):
+    out = io.BytesIO()
+    with Image.new("RGB", (25, 16), "red") as im:
+        im.save(out, "PDF", save_all=True, append_images=[im] * (pages - 1))
+    return out.getvalue()
+
+
+def office():
+    doc = package("docx", '<document><p><t>Hello</t><t>!</t></p><tbl><tc><p><t>Кот</t></p></tc></tbl>'
+                  '<blip embed="pic"/><blip link="remote"/></document>', {
+                      "word/_rels/document.xml.rels": '<Relationships>'
+                      '<Relationship Id="pic" Target="media/a.png" Type="image"/>'
+                      '<Relationship Id="remote" TargetMode="External" Target="file:///absent" Type="image"/>'
+                      '</Relationships>',
+                      "word/media/a.png": base64.b64decode(picture().split(",")[1])})
+    sheet = package("xlsx", '<workbook><sheet name="Money" id="1"/></workbook>', {
+        "xl/_rels/workbook.xml.rels": '<Relationships>'
+        '<Relationship Id="1" Target="/xl/worksheets/a.xml" Type="worksheet"/>'
+        '<Relationship Id="2" Target="sharedStrings.xml" Type="sharedStrings"/></Relationships>',
+        "xl/sharedStrings.xml": "<sst><si><t>T</t><r><t>otal</t></r></si></sst>",
+        "xl/worksheets/a.xml": '<worksheet><row><c r="A1" t="s"><v>0</v></c>'
+        '<c r="B1"><f>SUM(B2:B3)</f><v>42</v></c><c r="C1" t="inlineStr"><is><t>USD</t></is></c>'
+        '</row></worksheet>'})
+    slides = package("pptx", '<presentation xmlns:r="links"><sldId id="3" r:id="b"/>'
+                     '<sldId id="2" r:id="a"/></presentation>', {
+                         "ppt/_rels/presentation.xml.rels": '<Relationships>'
+                         '<Relationship Id="a" Type="slide" Target="slides/1.xml"/>'
+                         '<Relationship Id="b" Type="slide" Target="slides/2.xml"/></Relationships>',
+                         "ppt/slides/1.xml": "<sld><p><t>Last</t></p></sld>",
+                         "ppt/slides/2.xml": "<sld><p><t>First</t></p></sld>",
+                         "ppt/slides/_rels/2.xml.rels": '<Relationships><Relationship Id="c" Type="notesSlide"'
+                         ' Target="../notes/1.xml"/></Relationships>',
+                         "ppt/notes/1.xml": "<notes><p><t>Remember</t></p></notes>"})
+    return {"pdf": scan(), "docx": doc, "xlsx": sheet, "pptx": slides, "txt": "Пример".encode("cp1251")}
+
+
+def file(path, ext, raw, uri=True):
+    data = base64.b64encode(raw).decode()
+    if uri:
+        data = "data:" + documents.MIME[ext] + ";base64," + data
+    value = {"filename": "report." + ext, "file_data": data}
+    if path == RESPONSES:
+        return {"type": "input_file", **value}
+    return {"type": "file", "file": value}
+
+
+def request(path, content, role="user", stream=False):
+    key = "input" if path == RESPONSES else "messages"
+    return {"model": "sonnet", "stream": stream, key: [{"role": role, "content": content}]}
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_files(gateway, path, stream):
+    client, sent = gateway
+    content = [file(path, ext, raw) for ext, raw in office().items()]
+    content.insert(2, parts(path, picture("WEBP")))
+    content.append({"type": "input_text" if path == RESPONSES else "text", "text": "End"})
+    reply = client.post(path, json=request(path, content, stream=stream))
+    assert reply.status_code == 200 and "ok" in reply.text
+    blocks, = sent
+    assert [b["source"]["media_type"] for b in blocks[1:]] == ["image/jpeg", "image/png", "image/webp"]
+    prompt = blocks[0]["text"]
+    assert "sha256" not in prompt and "file_data" not in prompt and "base64" not in prompt
+    p, a, d, b, c, x, s, t, end = json.loads(prompt)["content"]
+    assert "Page 1" in p["text"] and "Hello!\nКот" in d["text"]
+    assert [r["index"] for r in (a, b, c)] == [1, 2, 3]
+    assert all(v in x["text"] for v in ("Money", "A1\tTotal", "B1\t=SUM(B2:B3) [cached 42]", "C1\tUSD"))
+    assert s["text"] == "Slide 1\nFirst\nNotes\nRemember\nSlide 2\nLast"
+    assert t["text"] == "Пример" and end["text"] == "End"
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_file_tool_round_trip(gateway, path):
+    api, sent = gateway
+    content = [file(path, "txt", b"alpha", False)]
+    data = request(path, content)
+    tool = {"name": "see"}
+    data["tools"] = [{"type": "function", **(tool if path == RESPONSES else {"function": tool})}]
+    reply = api.post(path, json=data).json()
+    output = [file(path, "txt", b"bravo")]
+    if path == RESPONSES:
+        call, = reply["output"]
+        data["input"] += [call, {"type": "function_call_output", "call_id": call["call_id"], "output": output}]
+    else:
+        msg = reply["choices"][0]["message"]
+        data["messages"] += [msg, {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": output}]
+    answer = api.post(path, json=data | {"stream": True})
+    assert answer.status_code == 200 and "ok" in answer.text
+    assert "bravo" in sent[-1] and "alpha" in sent[-1]
+    if path == RESPONSES:
+        data["input"] += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+        assert api.post(path, json=data).status_code == 200
+        # The text is identical after decoding, but file bytes have changed.
+        output[0] = file(path, "txt", b"\xef\xbb\xbfbravo")
+        assert api.post(path, json=data).status_code == 400
+        output[0] = file(path, "txt", b"bravo")
+        content[0] = file(path, "txt", b"\xef\xbb\xbfalpha")
+        assert api.post(path, json=data).status_code == 400
+        assert len(sent) == 3
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_invalid(gateway, path):
+    api, sent = gateway
+    for extra in ({"file_url": "file:///private"}, {"file_id": "private"}, {"filename": "../private.txt"},
+                  {"filename": "private.doc"}, {"filename": "private.pdf"}, {"file_data": "AA==="},
+                  {"file_data": "https://example.invalid/private"}, {"file_data": "AB=="}):
+        part = file(path, "txt", b"private")
+        part.get("file", part).update(extra)
+        reply = api.post(path, json=request(path, [part]))
+        assert reply.status_code == 400 and "private" not in reply.text
+    for role in ("system", "assistant", "developer"):
+        assert api.post(path, json=request(path, [file(path, "txt", b"abc")], role)).status_code == 400
+    assert not sent
+
+
+def test_reject_before_cli(gateway):
+    api, sent = gateway
+    for ext, raw in [
+        ("pdf", b"private"), ("txt", b"private\x00"), ("docx", b"PK\x03\x04private"),
+        ("docx", package("docx", "<!DOCTYPE a><document><t>private</t></document>")),
+        ("docx", package("docx", "<document><t>private</t></document>", {"../private": "x"})),
+        ("docx", package("docx", "<document><t>private</t></document>", mime="macroEnabled")),
+        ("docx", package("docx", "<document/>", {"word/vbaProject.bin": "private"})),
+        ("pptx", office()["xlsx"]),
+    ]:
+        reply = api.post(CHAT, json=request(CHAT, [file(CHAT, ext, raw)], stream=True))
+        assert reply.status_code == 400 and "private" not in reply.text, ext
+    assert not sent
+
+
+def test_limits(gateway, monkeypatch):
+    api, sent = gateway
+    for ext, raw, count in (("txt", b"a", 9), ("txt", b"x" * 60_001, 2), ("pdf", scan(6), 2),
+                            ("docx", package("docx", "x" * 4_000_001), 1)):
+        reply = api.post(CHAT, json=request(CHAT, [file(CHAT, ext, raw)] * count))
+        assert reply.status_code == 413 and "file_too_large" in reply.text
+    monkeypatch.setattr(documents, "MAX_SIZE", 4)
+    for count in (1, 2):
+        data = request(CHAT, [file(CHAT, "txt", b"12345" if count == 1 else b"123")] * count)
+        assert api.post(CHAT, json=data).status_code == 413
+    assert not sent
+
+
+def test_encoding_and_worker(gateway, monkeypatch):
+    client, sent = gateway
+    original = subprocess.run
+
+    def checked(*args, **kwargs):
+        assert "CCI_API_KEY" not in kwargs["env"] and kwargs["timeout"] <= 12
+        return original(*args, **kwargs)
+
+    monkeypatch.setenv("CCI_API_KEY", "private")
+    monkeypatch.setattr(subprocess, "run", checked)
+    values = ["Привет", "日本語", "hello"]
+    content = [file(CHAT, "txt", v.encode(c)) for v, c in zip(values, ("utf-16", "utf-8-sig", "utf-8"))]
+    assert client.post(CHAT, json=request(CHAT, content)).status_code == 200
+    assert all(v in sent[-1] for v in values)
+
+
+def test_local(tmp_path):
+    files = []
+    for ext, raw in office().items():
+        path = tmp_path / ("Отчёт." + ext)
+        path.write_bytes(raw)
+        files.append(path)
+    script = Path(__file__).resolve().parents[1] / "prepare_documents.py"
+    args = [sys.executable, "-I", "-B", "-X", "utf8", script, "--output", tmp_path, *files]
+    for _ in range(2):
+        done = subprocess.run(args, capture_output=True, check=True, timeout=30)
+        dest = Path(done.stdout.decode().strip())
+        assert dest.parent == tmp_path
+        assert sorted(f.name for f in dest.iterdir()) == ["documents.txt", "image-01.jpg", "image-02.png"]
+        assert "Пример" in (dest / "documents.txt").read_text(encoding="utf-8")
+    assert len(list(tmp_path.glob("documents-*"))) == 2
+
+
+def text_pdf():
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = []
+    content = b"BT /F1 14 Tf 10 30 Td (Document number 123) Tj ET"
+    for index, obj in enumerate([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 70] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ], 1):
+        offsets.append(buf.tell())
+        buf.write(b"%d 0 obj\n%s\nendobj\n" % (index, obj))
+    xref = buf.tell()
+    buf.write(b"xref\n0 6\n0000000000 65535 f \n")
+    for offset in offsets:
+        buf.write(b"%010d 00000 n \n" % offset)
+    buf.write(b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+    return buf.getvalue()
+
+
+def test_pdf_layer(gateway):
+    api, sent = gateway
+    part = file(RESPONSES, "pdf", text_pdf())
+    del part["filename"]
+    reply = api.post(RESPONSES, json=request(RESPONSES, [part]))
+    assert reply.status_code == 200
+    text, image = sent[0]
+    assert "Document number 123" in text["text"] and "document.pdf" in text["text"]
+    assert image["source"]["media_type"] == "image/jpeg"

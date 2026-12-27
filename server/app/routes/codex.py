@@ -148,7 +148,7 @@ async def responses(request: Request):
         if body is None:
             return chat.Disconnected(status_code=499)
         req, names = parse(body, allowed, ledger)
-        await images.validate_images(req, request.app.state.image_limiter)
+        await images.validate_attachments(req, request.app.state.image_limiter)
         transaction = ledger.accept(req)
     except (ValueError, KeyError, TypeError, RecursionError, IndexError):
         raise OpenAIError('Malformed Responses input', code='invalid_request', param='input') from None
