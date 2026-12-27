@@ -170,7 +170,8 @@ def test_incomplete_turn_consumes_results_but_creates_no_calls(scenario, monkeyp
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_oversized_batch_fails_before_issuing_calls_and_allows_retry(scenario, monkeypatch, stream):
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_oversized_batch_fails_before_issuing_calls_and_allows_retry(scenario, monkeypatch, stream, batch_size):
     client, issue, _ = scenario
     ledger = client.app.state.codex_calls
     ledger.limit = 1
@@ -179,7 +180,7 @@ def test_oversized_batch_fails_before_issuing_calls_and_allows_retry(scenario, m
 
     async def oversized(*args):
         block = {"type": "tool_use", "name": cli.PREFIX + "echo", "input": {}}
-        yield json.dumps({"type": "assistant", "message": {"content": [block, block]}})
+        yield json.dumps({"type": "assistant", "message": {"content": [block] * batch_size}})
         yield json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True})
         yield 1
 
@@ -194,8 +195,69 @@ def test_oversized_batch_fails_before_issuing_calls_and_allows_retry(scenario, m
         assert "response.output_item.done" not in result.text and "response.completed" not in result.text
     else:
         assert result.status_code == 502 and result.json()["error"]["code"] == "invalid_tool_call"
-    assert ledger.calls == original and not ledger.claimed
+    assert ledger.calls == original and not ledger.claimed and not ledger._active
     assert client.post(URL, json=data).status_code == 200
+
+
+def issued_call(result, stream):
+    assert result.status_code == 200
+    if stream:
+        events = [json.loads(row[6:]) for row in result.text.splitlines() if row.startswith("data: ")]
+        assert events[-1]["type"] == "response.completed"
+        answer = events[-1]["response"]
+    else:
+        answer = result.json()
+    call, = answer["output"]
+    assert call["type"] == "function_call"
+    return [call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_full_ledger_preserves_old_chat_at_exact_capacity(scenario, stream):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    ledger.limit = 2
+    data = issue()
+    old = data["input"][1]["call_id"]
+    other = issue()["input"][1]["call_id"]
+    assert list(ledger.calls) == [old, other]
+    data["input"][-1]["content"] = "ask"
+    result = client.post(URL, json=data | {"stream": stream})
+    data["input"].extend(issued_call(result, stream))
+    assert list(ledger.calls) == [old, data["input"][-1]["call_id"]]
+    assert client.post(URL, json=data).json()["status"] == "completed"
+    assert not ledger._active and not ledger.claimed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_concurrent_turn_protects_history_until_closed(scenario, stream):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    ledger.limit = 2
+    other = issue()
+    req, _ = parse(other, [model_info("sonnet", "Sonnet", 1, {"high"})], ledger)
+    in_flight = ledger.accept(req)
+    data = issue(finish=False)
+    data["input"][-1]["output"] = "ask"
+    original = ledger.calls.copy()
+
+    # Each chat needs one existing entry. A new call cannot evict either.
+    result = client.post(URL, json=data | {"stream": stream})
+    if stream:
+        frames = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+        assert [f["sequence_number"] for f in frames] == list(range(len(frames)))
+        assert frames[-1]["type"] == "response.failed"
+        assert frames[-1]["response"]["error"]["code"] == "invalid_tool_call"
+        assert not any(f["type"].endswith(".done") for f in frames)
+    else:
+        assert result.status_code == 502 and result.json()["error"]["code"] == "invalid_tool_call"
+    assert ledger.calls == original and not ledger.claimed
+    ledger.release(in_flight)
+
+    result = client.post(URL, json=data | {"stream": stream})
+    data["input"].extend(issued_call(result, stream))
+    assert client.post(URL, json=data).json()["status"] == "completed"
+    assert not ledger._active and not ledger.claimed
 
 
 def test_cannot_mix_history_with_new_system_input(scenario):
@@ -240,11 +302,14 @@ def test_disconnect_immediately_after_first_callable_item(scenario, parallel):
             async for event in stream:
                 if event["type"] == "response.output_item.done":
                     assert len(ledger.calls) == (2 if parallel else 1)
+                    # Calls remain protected while the client receives this batch.
+                    assert set(ledger.calls) == set(next(iter(ledger._active.values())))
                     return event["item"]
         finally:
             await stream.aclose()
 
     call = asyncio.run(disconnect())
+    assert not ledger._active
     data["input"] += [call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}]
     r = client.post(URL, json=data)
     if parallel:
@@ -332,7 +397,7 @@ def test_json_early_disconnect(scenario, monkeypatch, path, options):
         patch.setattr(cli, "lines", paused)
         asyncio.run(json_request(client.app, path, body | options, started, send))
     assert started.is_set() and closed.is_set()
-    assert not ledger.claimed
+    assert not ledger.claimed and not ledger._active
     if path == URL:
         call_id = body["input"][-1]["call_id"]
         assert not ledger.completed(call_id)
@@ -352,6 +417,7 @@ def test_json_disconnect_already_queued(scenario):
 
     asyncio.run(json_request(client.app, URL, body, gone, send))
     assert len(sent) == 1 and not client.app.state.codex_calls.claimed
+    assert not client.app.state.codex_calls._active
     assert client.post(URL, json=body).status_code == 200
 
 
@@ -369,3 +435,53 @@ def test_json_lost_response_keeps_confirmed_result(scenario):
     retry = client.post(URL, json=body)
     assert retry.status_code == 400 and retry.json()["error"]["code"] == "duplicate_call_id"
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("path", [URL, "/v1/chat/completions"])
+@pytest.mark.parametrize("failure", ["disconnect", "io"])
+def test_disconnect_during_upload_is_silent(scenario, path, failure):
+    client, _, sent = scenario
+    app = client.app
+    scope = {
+        "type": "http", "asgi": {"spec_version": "2.3"}, "method": "POST", "path": path,
+        "query_string": b"", "headers": [(b"authorization", b"Bearer " + app.state.settings.api_key.encode())],
+    }
+    chunks = iter([{"type": "http.request", "body": b'{"model":"so', "more_body": True}])
+
+    async def receive():
+        chunk = next(chunks, None)
+        if chunk:
+            return chunk
+        if failure == "io":
+            raise ConnectionResetError
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pytest.fail("response attempted after incomplete upload")
+
+    asyncio.run(app(scope, receive, send))
+    assert not sent and not app.state.codex_calls._active
+
+
+@pytest.mark.parametrize("path", [URL, "/v1/chat/completions"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_cli_without_result_preserves_disconnect_code(scenario, monkeypatch, path, stream):
+    client, _, _ = scenario
+
+    async def missing(*args):
+        yield 1
+
+    monkeypatch.setattr(cli, "lines", missing)
+    body = {"input": "ask"} if path == URL else {"messages": [{"role": "user", "content": "ask"}]}
+    result = client.post(path, json={"model": "sonnet", "stream": stream, **body})
+    if not stream:
+        assert result.status_code == 502 and result.json()["error"]["code"] == "upstream_disconnected"
+        return
+    assert result.status_code == 200
+    events = [json.loads(row[6:]) for row in result.text.splitlines() if row.startswith("data: {")]
+    if path == URL:
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["error"]["code"] == "upstream_disconnected"
+    else:
+        assert events[-1]["error"]["code"] == "upstream_disconnected"
+        assert result.text.endswith("data: [DONE]\n\n")

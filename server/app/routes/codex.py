@@ -87,12 +87,12 @@ def parse(body, allowed, ledger):
 async def relay(source, req, names, ledger, transaction):
     def commit(output):
         # A length-limited reply consumes its inputs but issues no unfinished calls.
-        ledger.finish(transaction, output, names)
-        ledger.release(transaction)
+        return ledger.finish(transaction, output, names)
 
     try:
+        available = ledger.limit - len(transaction.history)
         async with aclosing(events(source, req.model, names, issued=ledger.calls,
-                                   before_done=commit, max_calls=ledger.limit)) as stream:
+                                   before_done=commit, max_calls=available)) as stream:
             async for event in stream:
                 yield event
     finally:
@@ -113,6 +113,8 @@ async def responses(request: Request):
     ledger = request.app.state.codex_calls
     try:
         body = await chat.read_body(request)
+        if body is None:
+            return chat.Disconnected(status_code=499)
         req, names = parse(body, allowed, ledger)
         transaction = ledger.accept(req)
     except (ValueError, KeyError, TypeError, RecursionError, IndexError):

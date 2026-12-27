@@ -35,8 +35,8 @@ def _failure(error):
             value = error.get(key)
             if value in ('rate_limit_exceeded', 'rate_limit_error', 429, '429'):
                 return 'rate_limit_exceeded'
-            if value == 'invalid_tool_call':
-                return 'invalid_tool_call'
+            if value in ('invalid_tool_call', 'upstream_disconnected'):
+                return value
             if value in ('timeout', 'timeout_error', 'upstream_timeout', 504, '504'):
                 return 'timeout'
             if value in ('content_filter', 'content_policy_violation'):
@@ -151,6 +151,10 @@ async def events(source: Source, model: str, names: Names, *, issued=(),
     def event(type, **data):
         return dict(type=type, sequence_number=next(seq), **data)
 
+    def failed(code):
+        return event('response.failed', response=dict(base, status='failed', output=[],
+                     error=dict(code=code, message=_MESSAGES[code])))
+
     try:
         try:
             for kind in ('created', 'in_progress'):
@@ -224,8 +228,7 @@ async def events(source: Source, model: str, names: Names, *, issued=(),
         error = 'server_error'
 
     if error:
-        yield event('response.failed', response=dict(base, status='failed', output=[],
-                    error=dict(code=error, message=_MESSAGES[error])))
+        yield failed(error)
         return
 
     status = 'incomplete' if reason == 'length' else 'completed'
@@ -239,24 +242,25 @@ async def events(source: Source, model: str, names: Names, *, issued=(),
     for i, item in enumerate(items):
         if item['type'] == 'message':
             part = dict(type='output_text', text=''.join(text), annotations=[])
-            completed_events.append(event('response.output_text.done', **coords, text=part['text']))
-            completed_events.append(event('response.content_part.done', **coords, part=part))
+            completed_events.append(dict(type='response.output_text.done', **coords, text=part['text']))
+            completed_events.append(dict(type='response.content_part.done', **coords, part=part))
             done = dict(item, status=status, content=[part])
         elif status == 'incomplete':
             # Codex may execute a function as soon as it sees output_item.done.
             continue
         else:
             done = dict(item, status=status, arguments=arguments[i])
-            completed_events.append(event('response.function_call_arguments.done', item_id=item['id'],
+            completed_events.append(dict(type='response.function_call_arguments.done', item_id=item['id'],
                                           output_index=i, arguments=arguments[i], name=item['name']))
         final['output'].append(done)
-        completed_events.append(event('response.output_item.done', output_index=i, item=done))
+        completed_events.append(dict(type='response.output_item.done', output_index=i, item=done))
     # A client may act on the first done item and disconnect immediately.
     # Register the entire validated batch before exposing any executable item.
-    if before_done is not None:
-        before_done(final['output'])
+    if before_done is not None and before_done(final['output']) is False:
+        yield failed('invalid_tool_call')
+        return
     for completed in completed_events:
-        yield completed
+        yield event(**completed)
     yield event('response.' + status, response=final)
 
 

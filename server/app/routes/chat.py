@@ -9,6 +9,7 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
 from app import cli
 from app.config import LEVELS
@@ -74,10 +75,14 @@ async def collect_json(request, collect, *args):
 
 async def read_body(request):
     payload = bytearray()
-    async for chunk in request.stream():
-        if len(payload) + len(chunk) > BODY_LIMIT:
-            raise OpenAIError("Input is too large", status_code=413)
-        payload.extend(chunk)
+    try:
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > BODY_LIMIT:
+                raise OpenAIError("Input is too large", status_code=413)
+            payload.extend(chunk)
+    except (ClientDisconnect, OSError):
+        # Only a complete JSON object can reach either route.
+        return None
     try:
         body = json.loads(payload)
         if isinstance(body, dict):
@@ -225,4 +230,7 @@ async def chat_json(settings, req):
 
 @router.post("/v1/chat/completions")
 async def chat(request: Request):
-    return await chat_completions(parse(await read_body(request), request.app.state.settings), request)
+    body = await read_body(request)
+    if body is None:
+        return Disconnected(status_code=499)
+    return await chat_completions(parse(body, request.app.state.settings), request)
