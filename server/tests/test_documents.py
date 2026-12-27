@@ -15,12 +15,12 @@ from app.convert import MAIN
 from test_images import gateway, CHAT, RESPONSES, picture, parts
 
 
-def package(ext, main, extra=None, mime=None):
+def package(ext, main, extra=None, mime=None, content_types=""):
     path, kind = MAIN[ext]
     mime = mime or documents.OFFICE + kind + ".main+xml"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("[Content_Types].xml", f'<Types><Override PartName="/{path}" ContentType="{mime}"/></Types>')
+        z.writestr("[Content_Types].xml", f'<Types>{content_types}<Override PartName="/{path}" ContentType="{mime}"/></Types>')
         z.writestr(path, main)
         for name, value in (extra or {}).items():
             z.writestr(name, value)
@@ -354,3 +354,26 @@ def test_office_tab_stops_do_not_insert_text(gateway, path):
     word, presentation = json.loads(sent[0])["content"]
     assert word["text"] == "Цена\t100\n\tИтого\t100\nАБ-8\t250"
     assert presentation["text"] == "Slide 1\nАБ-8\t250"
+
+
+@pytest.mark.parametrize("ext,override", [("jfif", True), ("jpe", False), ("bin", True), ("jpegdata", False)])
+def test_office_embedded_mime(gateway, ext, override):
+    api, sent = gateway
+    name = "word/media/picture." + ext
+    declaration = (f'<Override PartName="/{name}" ContentType="image/jpeg"/>' if override else
+                   f'<Default Extension="{ext}" ContentType="image/jpeg"/>')
+    source = picture("JPEG").split(",")[1]
+
+    def doc(image):
+        return package("docx", '<document><blip embed="pic"/></document>', {
+            "word/_rels/document.xml.rels": '<Relationships><Relationship Id="pic" '
+            f'Target="media/picture.{ext}" Type="image"/></Relationships>', name: image,
+        }, content_types=declaration)
+
+    for path in (CHAT, RESPONSES):
+        original = file(path, "docx", doc(base64.b64decode(source)))
+        assert api.post(path, json=request(path, [original])).status_code == 200
+        assert sent[-1][1]["source"] == {"type": "base64", "media_type": "image/jpeg", "data": source}
+        wrong = file(path, "docx", doc(base64.b64decode(picture().split(",")[1])))
+        assert api.post(path, json=request(path, [wrong])).status_code == 400
+    assert len(sent) == 2

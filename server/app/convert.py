@@ -21,7 +21,10 @@ MAIN = {
     "xlsx": ("xl/workbook.xml", "spreadsheetml.sheet"),
     "pptx": ("ppt/presentation.xml", "presentationml.presentation"),
 }
-TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+TYPES = {
+    ".png": "image/png", ".webp": "image/webp",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jpe": "image/jpeg", ".jfif": "image/jpeg",
+}
 
 
 class Limit(Exception):
@@ -217,7 +220,12 @@ class Office:
             if path in self.seen:
                 continue
             self.seen.add(path)
-            mime = TYPES.get(posixpath.splitext(path)[1].lower())
+            ext = posixpath.splitext(path)[1].lower()
+            # OOXML may use a part-specific MIME override or a default per
+            # extension. All selected payloads must still pass image decoding.
+            mime = self.overrides.get("/" + path, self.defaults.get(ext))
+            if mime not in TYPES.values():
+                mime = TYPES.get(ext)
             if mime:
                 self.out.image("Embedded picture", mime, self.read(path, 5_000_000))
             else:
@@ -337,9 +345,18 @@ class Office:
 
     def convert(self, ext):
         main, kind = MAIN[ext]
-        overrides = self.xml("[Content_Types].xml")
-        types = [e.get("ContentType") for e in elements(overrides, "Override") if e.get("PartName") == "/" + main]
-        require(types == ["application/vnd.openxmlformats-officedocument." + kind + ".main+xml"])
+        types = self.xml("[Content_Types].xml")
+        self.overrides, self.defaults = {}, {}
+        for item in types:
+            if local(item.tag) == "Override":
+                key, table = item.attrib["PartName"], self.overrides
+            elif local(item.tag) == "Default":
+                key, table = "." + item.attrib["Extension"].lower(), self.defaults
+            else:
+                continue
+            require(key not in table)
+            table[key] = item.attrib["ContentType"].strip().lower()
+        require(self.overrides["/" + main] == "application/vnd.openxmlformats-officedocument." + kind + ".main+xml")
         getattr(self, ext)(main, self.xml(main))
 
 
