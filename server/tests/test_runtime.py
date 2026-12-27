@@ -760,3 +760,29 @@ def test_empty_quota_events_do_not_clear_or_refresh_measurement(monkeypatch):
     assert quota.snapshot()["seven_day"] == previous["seven_day"]
     report({"five_hour": {"utilization": 0}})
     assert quota.snapshot()["updated_at"] == now and quota.snapshot()["five_hour"]["used_percentage"] == 0
+
+
+@pytest.mark.parametrize("path", [CHAT, "/v1/responses"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("size", [30, 250_000])
+def test_cli_closing_stdin(settings, monkeypatch, path, stream, size):
+    script = "import sys; sys.stdin.buffer.read(1)"
+    monkeypatch.setattr(cli, "build_command", lambda *_: [sys.executable, "-I", "-B", "-c", script])
+    text = "a" * size
+    body = {"messages": [{"role": "user", "content": text}]} if path == CHAT else {"input": text}
+    with TestClient(create_app(settings), headers={"authorization": "Bearer " + settings.api_key}) as client:
+        resp = client.post(path, json={"model": "sonnet", "stream": stream, **body})
+    assert resp.status_code == (200 if stream else 502)
+    assert "upstream_disconnected" in resp.text
+    assert not list(settings.workdir.glob("turn-*"))
+
+
+def test_cli_closing_stdin_does_not_discard_output(settings, api, monkeypatch):
+    script = """import sys, json
+sys.stdin.buffer.read(1)
+print(json.dumps({"type": "result", "subtype": "success", "result": "received"}))
+"""
+    monkeypatch.setattr(cli, "build_command", lambda *_: [sys.executable, "-I", "-B", "-c", script])
+    resp = api.post(CHAT, json={"model": "sonnet", "messages": [{"role": "user", "content": "a" * 250_000}]})
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "received"

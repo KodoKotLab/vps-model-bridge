@@ -84,9 +84,45 @@ def parse(body, allowed, ledger):
     return req, names
 
 
-async def relay(source, req, names, ledger, transaction):
+def continuation_fits(body, output):
+    """Check that replaying these exact items with empty results is possible."""
+    results = [dict(type='function_call_output', call_id=item['call_id'], output='')
+               for item in output if item['type'] == 'function_call']
+    if not results:
+        return True
+    history = body['input']
+    if isinstance(history, str):
+        history = [dict(role='user', content=history)]
+    followup = dict(body, input=[*history, *output, *results])
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    remaining = chat.BODY_LIMIT
+    for part in encoder.iterencode(followup):
+        remaining -= len(part.encode('utf-8'))
+        if remaining < 0:
+            return False
+    return True
+
+
+class TurnResponse(JSONResponse):
+    """Keep ledger entries pinned through the last ASGI send, including JSON."""
+
+    def __init__(self, content, ledger, transaction):
+        super().__init__(content, headers=HEADERS)
+        self.ledger = ledger
+        self.transaction = transaction
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.ledger.release(self.transaction)
+
+
+async def relay(source, req, names, ledger, transaction, *, body=None, release_on_close=True):
     def commit(output):
         # A length-limited reply consumes its inputs but issues no unfinished calls.
+        if body is not None and not continuation_fits(body, output):
+            return False
         return ledger.finish(transaction, output, names)
 
     try:
@@ -96,7 +132,8 @@ async def relay(source, req, names, ledger, transaction):
             async for event in stream:
                 yield event
     finally:
-        ledger.release(transaction)
+        if release_on_close:
+            ledger.release(transaction)
         with anyio.CancelScope(shield=True):
             await source.aclose()
 
@@ -124,17 +161,22 @@ async def responses(request: Request):
     except BaseException:
         ledger.release(transaction)
         raise
-    stream = relay(upstream.body_iterator, req, names, ledger, transaction)
-    if body.get('stream'):
+    streaming = body.get('stream', False)
+    stream = relay(upstream.body_iterator, req, names, ledger, transaction,
+                   body=body, release_on_close=streaming)
+    if streaming:
         return chat.EventStream(encode(stream), release=lambda: ledger.release(transaction))
+    response = None
     try:
-        return await chat.collect_json(request, response_json, stream)
+        response = await chat.collect_json(request, response_json, stream, ledger, transaction)
+        return response
     finally:
-        # Even cancellation before relay's first iteration must free this claim.
-        ledger.release(transaction)
+        # Only a successfully built JSON response owns the final release.
+        if not isinstance(response, TurnResponse):
+            ledger.release(transaction)
 
 
-async def response_json(stream):
+async def response_json(stream, ledger, transaction):
     async with aclosing(stream):
         async for event in stream:
             if event['type'] == 'response.failed':
@@ -142,5 +184,5 @@ async def response_json(stream):
                 status = {'timeout':504, 'rate_limit_exceeded':429}.get(code,502)
                 raise OpenAIError('Upstream failed', status_code=status, type='upstream_error', code=code)
             if event['type'] in ('response.completed','response.incomplete'):
-                return JSONResponse(event['response'], headers=HEADERS)
+                return TurnResponse(event['response'], ledger, transaction)
     raise OpenAIError('Missing terminal event', status_code=502, code='upstream_disconnected')

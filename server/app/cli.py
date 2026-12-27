@@ -97,9 +97,15 @@ async def lines(settings, req):
             )
         try:
             await anyio.lowlevel.checkpoint_if_cancelled()
-            proc.stdin.write(transcript(req))
-            await proc.stdin.drain()
-            proc.stdin.close()
+            try:
+                proc.stdin.write(transcript(req))
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                # The child can close stdin early. Drain any final events on
+                # stdout so generate() can distinguish a result from a lost CLI.
+                pass
+            finally:
+                proc.stdin.close()
             async for line in proc.stdout:
                 yield line
             yield await proc.wait()

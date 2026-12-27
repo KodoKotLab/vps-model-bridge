@@ -11,7 +11,8 @@ from starlette.requests import ClientDisconnect
 from app import cli
 from app.config import Settings
 from app.main import create_app
-from app.routes.codex import parse, model_info, relay
+from app.routes import chat
+from app.routes.codex import continuation_fits, parse, model_info, relay
 
 URL = "/v1/responses"
 TOOL = {"type": "function", "name": "echo"}
@@ -485,3 +486,71 @@ def test_cli_without_result_preserves_disconnect_code(scenario, monkeypatch, pat
     else:
         assert events[-1]["error"]["code"] == "upstream_disconnected"
         assert result.text.endswith("data: [DONE]\n\n")
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_json_protects_calls_while_sending(scenario, lost):
+    client, _, _ = scenario
+    ledger = client.app.state.codex_calls
+    ledger.limit = 1
+    body = {"model": "sonnet", "tools": [TOOL], "input": [{"role": "user", "content": "ask"}]}
+    actions, statuses = [], []
+
+    async def competing(message):
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            actions.extend(json.loads(message["body"])["output"])
+            await json_request(client.app, URL, body, asyncio.Event(), competing)
+            if lost:
+                raise OSError("lost response")
+
+    if lost:
+        with pytest.raises(OSError, match="lost response"):
+            asyncio.run(json_request(client.app, URL, body, asyncio.Event(), send))
+    else:
+        asyncio.run(json_request(client.app, URL, body, asyncio.Event(), send))
+    assert statuses == [502]
+    assert not ledger._active and not ledger.claimed
+    call, = actions
+    body["input"].extend([call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}])
+    assert client.post(URL, json=body).json()["status"] == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_output_needs_room_for_empty_results(scenario, monkeypatch, stream):
+    client, issue, _ = scenario
+    ledger = client.app.state.codex_calls
+    body = issue(finish=False)
+    body["input"][-1]["output"] = "ask"
+    body["stream"] = stream
+    original = ledger.calls.copy()
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    with monkeypatch.context() as patch:
+        patch.setattr(chat, "BODY_LIMIT", len(raw) + 10)
+        result = client.post(URL, content=raw)
+    if stream:
+        assert result.status_code == 200 and "response.output_item.done" not in result.text
+        assert "response.function_call_arguments.done" not in result.text
+        assert "response.failed" in result.text and "invalid_tool_call" in result.text
+    else:
+        assert result.status_code == 502 and result.json()["error"]["code"] == "invalid_tool_call"
+    assert ledger.calls == original and not ledger._active and not ledger.claimed
+    body["input"].extend(issued_call(client.post(URL, content=raw), stream))
+    assert client.post(URL, json=body | {"stream": False}).json()["status"] == "completed"
+
+
+def test_replay_budget_counts_utf8_and_string_input(monkeypatch):
+    body = {"input": "Данные", "model": "sonnet", "tools": [TOOL]}
+    calls = [{"type": "function_call", "name": "echo", "call_id": key,
+              "arguments": '{"text":"Привет"}'} for key in ("first", "second")]
+    history = [{"role": "user", "content": "Данные"}, *calls]
+    history.extend({"type": "function_call_output", "call_id": key, "output": ""} for key in ("first", "second"))
+    size = len(json.dumps(body | {"input": history}, ensure_ascii=False, separators=(",", ":")).encode())
+    monkeypatch.setattr(chat, "BODY_LIMIT", size)
+    assert continuation_fits(body, calls)
+    monkeypatch.setattr(chat, "BODY_LIMIT", size - 1)
+    assert not continuation_fits(body, calls)
+    assert continuation_fits(body, [{"type": "message"}])
