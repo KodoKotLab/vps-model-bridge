@@ -239,7 +239,11 @@ class Office:
 
     def pptx(self, name, root):
         require(local(root.tag) == "presentation")
-        for i, slide in enumerate(elements(root, "sldId"), 1):
+        # Section and custom-show extensions can repeat slide IDs without
+        # relationships. Only the main, direct list defines playback order.
+        slide_list, = [e for e in root if local(e.tag) == "sldIdLst"]
+        slides = (e for e in slide_list if local(e.tag) == "sldId")
+        for i, slide in enumerate(slides, 1):
             # p:sldId carries both numeric id and namespaced r:id.
             key, = [v for k, v in slide.attrib.items() if k.endswith("}id")]
             path, kind = self.links(name)[key]
@@ -257,11 +261,18 @@ class Office:
         for path, kind in self.links(name).values():
             if kind == "sharedStrings":
                 strings = [rich(item) for item in elements(self.xml(path), "si")]
-        for sheet in elements(root, "sheet"):
-            path = self.target(name, sheet, "worksheet")
+        sheets, = [e for e in root if local(e.tag) == "sheets"]
+        for sheet in sheets:
+            if local(sheet.tag) != "sheet":
+                continue
+            path, kind = self.links(name)[attribute(sheet, "id")]
+            self.out.add("Sheet " + sheet.attrib["name"] + " (" + sheet.get("state", "visible") + ")")
+            if kind == "chartsheet":
+                self.out.add("[Chart sheet omitted]")
+                continue
+            require(kind == "worksheet")
             data = self.xml(path)
             require(local(data.tag) == "worksheet")
-            self.out.add("Sheet " + sheet.attrib["name"] + " (" + sheet.get("state", "visible") + ")")
             for row_i, row in enumerate(elements(data, "row"), 1):
                 for col_i, cell in enumerate(row, 1):
                     if local(cell.tag) != "c":
@@ -274,7 +285,8 @@ class Office:
                         require(value.isdecimal())
                         value = strings[int(value)]
                     elif kind == "inlineStr":
-                        value = rich(fields["is"])
+                        # Writers can omit the entire is element for a blank cell.
+                        value = rich(fields["is"]) if "is" in fields else ""
                     elif kind == "b" and value in ("0", "1"):
                         value = "TRUE" if value == "1" else "FALSE"
                     if "f" in fields:

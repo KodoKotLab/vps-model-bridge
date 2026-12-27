@@ -42,16 +42,20 @@ def office():
                       '<Relationship Id="remote" TargetMode="External" Target="file:///absent" Type="image"/>'
                       '</Relationships>',
                       "word/media/a.png": base64.b64decode(picture().split(",")[1])})
-    sheet = package("xlsx", '<workbook><sheet name="Money" id="1"/></workbook>', {
+    sheet = package("xlsx", '<workbook><sheets><sheet name="Money" id="1"/>'
+        '<sheet name="Chart" id="3"/></sheets></workbook>', {
         "xl/_rels/workbook.xml.rels": '<Relationships>'
         '<Relationship Id="1" Target="/xl/worksheets/a.xml" Type="worksheet"/>'
-        '<Relationship Id="2" Target="sharedStrings.xml" Type="sharedStrings"/></Relationships>',
+        '<Relationship Id="2" Target="sharedStrings.xml" Type="sharedStrings"/>'
+        '<Relationship Id="3" Target="chartsheets/one.xml" Type="chartsheet"/></Relationships>',
+        "xl/chartsheets/one.xml": "<chartsheet/>",
         "xl/sharedStrings.xml": "<sst><si><t>T</t><r><t>otal</t></r></si></sst>",
-        "xl/worksheets/a.xml": '<worksheet><row><c r="A1" t="s"><v>0</v></c>'
+        "xl/worksheets/a.xml": '<worksheet><row><c r="A1" t="inlineStr"/><c r="D1" t="s"><v>0</v></c>'
         '<c r="B1"><f>SUM(B2:B3)</f><v>42</v></c><c r="C1" t="inlineStr"><is><t>USD</t></is></c>'
         '</row></worksheet>'})
-    slides = package("pptx", '<presentation xmlns:r="links"><sldId id="3" r:id="b"/>'
-                     '<sldId id="2" r:id="a"/></presentation>', {
+    slides = package("pptx", '<presentation xmlns:r="links"><sldIdLst><sldId id="3" r:id="b"/>'
+                     '<sldId id="2" r:id="a"/></sldIdLst>'
+                     '<extLst><section><sldIdLst><sldId id="3"/></sldIdLst></section></extLst></presentation>', {
                          "ppt/_rels/presentation.xml.rels": '<Relationships>'
                          '<Relationship Id="a" Type="slide" Target="slides/1.xml"/>'
                          '<Relationship Id="b" Type="slide" Target="slides/2.xml"/></Relationships>',
@@ -94,7 +98,8 @@ def test_mixed_files(gateway, path, stream):
     p, a, d, b, c, x, s, t, end = json.loads(prompt)["content"]
     assert "Page 1" in p["text"] and "Hello!\nКот" in d["text"]
     assert [r["index"] for r in (a, b, c)] == [1, 2, 3]
-    assert all(v in x["text"] for v in ("Money", "A1\tTotal", "B1\t=SUM(B2:B3) [cached 42]", "C1\tUSD"))
+    assert all(v in x["text"] for v in ("Money", "D1\tTotal", "B1\t=SUM(B2:B3) [cached 42]", "C1\tUSD"))
+    assert "Chart sheet omitted" in x["text"]
     assert s["text"] == "Slide 1\nFirst\nNotes\nRemember\nSlide 2\nLast"
     assert t["text"] == "Пример" and end["text"] == "End"
 
