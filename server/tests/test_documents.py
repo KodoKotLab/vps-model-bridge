@@ -255,10 +255,12 @@ def test_spreadsheet_strings(gateway):
         "xl/sheet.xml": '<worksheet><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
         '<c r="C1" t="inlineStr"><is><t>_x005F_x000A_</t></is></c>'
         '<c r="D1" t="str"><v>_xD83D__xDC31_</v></c>'
-        '<c r="E1" t="inlineStr"><is><t>_x0000_</t></is></c></row></worksheet>'})
+        '<c r="E1" t="inlineStr"><is><t>_x0000_</t></is></c>'
+        '<c r="F1" t="inlineStr"><is><t>A&#127;B&#133;C&#159;D</t></is></c></row></worksheet>'})
     assert api.post(CHAT, json=request(CHAT, [file(CHAT, "xlsx", book)])).status_code == 200
     assert json.loads(sent[0])["content"][0]["text"].split("\n", 1)[1] == (
-        "A1\tИмя\r\nФамилия\nB1\tABC_x1234_\nC1\t_x000A_\nD1\t🐱\nE1\t\\u0000")
+        "A1\tИмя\r\nФамилия\nB1\tABC_x1234_\nC1\t_x000A_\nD1\t🐱\nE1\t\\u0000"
+        "\nF1\tA\\u007fB\\u0085C\\u009fD")
 
 
 def test_pdf_rounding(gateway):
@@ -277,3 +279,29 @@ def test_sql_data_url(gateway, path, stream):
     assert part.get("file", part)["file_data"] == "data:application/sql;base64,U0VMRUNUIDE="
     reply = api.post(path, json=request(path, [part], stream=stream))
     assert reply.status_code == 200 and "SELECT 1" in sent[0]
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+@pytest.mark.parametrize("stream", [False, True])
+def test_pdf_page_limit(gateway, path, stream):
+    api, sent = gateway
+    ok = file(path, "pdf", text_pdf(b"100000 12000"))
+    assert api.post(path, json=request(path, [ok], stream=stream)).status_code == 200
+    for size in (b"100001 12000", b"12000 100001"):
+        large = file(path, "pdf", text_pdf(size))
+        reply = api.post(path, json=request(path, [large], stream=stream))
+        assert reply.status_code == 413 and reply.json()["error"]["code"] == "file_too_large"
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_document_name_length(gateway, path):
+    api, sent = gateway
+    part = file(path, "txt", b"sample")
+    value = part.get("file", part)
+    value["filename"] = "а" * 196 + ".txt"
+    assert api.post(path, json=request(path, [part])).status_code == 200
+    value["filename"] = "а" + value["filename"]
+    reply = api.post(path, json=request(path, [part]))
+    assert reply.status_code == 400 and reply.json()["error"]["code"] == "invalid_file"
+    assert len(sent) == 1

@@ -92,7 +92,8 @@ def pdf(raw, out):
             page = document[i]
             try:
                 w, h = page.get_size()
-                require(all(math.isfinite(x) and 0 < x <= 100_000 for x in (w, h)))
+                require(all(math.isfinite(x) and x > 0 for x in (w, h)))
+                bound(max(w, h) <= 100_000)
                 # PDFium rounds dimensions up. Round the ratio down so a
                 # floating-point product just over 1440 cannot add a pixel.
                 scale = min(3, math.nextafter(1440 / max(w, h), 0.0))
@@ -131,11 +132,11 @@ def attribute(node, key):
 
 def xstring(value):
     """SpreadsheetML encodes special UTF-16 units, including literal underscores."""
-    if "_x" not in value:
-        return value
-    # A single pass is important: _x005F_x1234_ represents the literal _x1234_.
-    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), value)
-    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    text = value
+    if "_x" in value:
+        # A single pass is important: _x005F_x1234_ represents the literal _x1234_.
+        text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), value)
+        text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
     # Keep control codes that cannot be displayed out of the local text file.
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]",
                   lambda m: f"\\u{ord(m[0]):04x}", text)
