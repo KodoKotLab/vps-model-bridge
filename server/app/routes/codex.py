@@ -1,4 +1,4 @@
-"""Text-only Responses adapter. Reuse the in-process Chat handler, not a second CLI."""
+"""Multimodal Responses adapter. Reuse the in-process Chat handler, not a second CLI."""
 import json
 from contextlib import aclosing
 
@@ -6,6 +6,7 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from app import images
 from app.codex_input import convert
 from app.codex_output import events
 from app.errors import HEADERS, OpenAIError
@@ -49,7 +50,7 @@ def model_info(slug, label, priority, enabled):
         shell_type='unified_exec', visibility='list', supported_in_api=True, priority=priority,
         supports_reasoning_summary_parameter=False, support_verbosity=False,
         truncation_policy={'mode': 'bytes', 'limit': 10000}, experimental_supported_tools=[],
-        input_modalities=['text'], supports_reasoning_effort_updates=False)
+        input_modalities=['text', 'image'], supports_reasoning_effort_updates=False)
 
 
 @router.get('/v1/codex/models')
@@ -147,6 +148,7 @@ async def responses(request: Request):
         if body is None:
             return chat.Disconnected(status_code=499)
         req, names = parse(body, allowed, ledger)
+        await images.validate_images(req, request.app.state.image_limiter)
         transaction = ledger.accept(req)
     except (ValueError, KeyError, TypeError, RecursionError, IndexError):
         raise OpenAIError('Malformed Responses input', code='invalid_request', param='input') from None

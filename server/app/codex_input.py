@@ -1,4 +1,4 @@
-"""Translate the stateless, text-only Responses subset into a Chat request.
+"""Translate the stateless, multimodal Responses subset into a Chat request.
 
 This validates relationships *inside* the provided transcript. A continuation
 still needs to match the server's pending calls before it can be resumed.
@@ -22,18 +22,24 @@ def _fail(param: str, message: str, code: str = 'invalid_request') -> NoReturn:
     raise OpenAIError(message, param=param, code=code)
 
 
-def _text(value, path: str) -> str:
+def _content(value, path: str) -> str | list[dict]:
     if isinstance(value, str):
         return value
     if not isinstance(value, list):
         _fail(path, 'Expected text or an array of text parts')
     parts = []
     for i, part in enumerate(value):
+        if isinstance(part, dict) and part.get('type') == 'input_image':
+            if part.get('file_id') is not None or not isinstance(part.get('image_url'), str):
+                _fail(f'{path}[{i}]', 'Use inline data for images', 'invalid_image')
+            parts.append({'type': 'image_url', 'image_url': {
+                'url': part['image_url'], 'detail': part.get('detail')}})
+            continue
         if (not isinstance(part, dict) or part.get('type') not in ('input_text', 'output_text')
                 or not isinstance(part.get('text'), str)):
-            _fail(f'{path}[{i}]', 'Only input_text and output_text are supported', 'unsupported_content')
-        parts.append(part['text'])
-    return '\n'.join(parts)
+            _fail(f'{path}[{i}]', 'Expected text or an inline input_image', 'unsupported_content')
+        parts.append({'type': 'text', 'text': part['text']})
+    return parts
 
 
 def _identifier(value, path: str) -> str:
@@ -120,7 +126,7 @@ def _history(items, names: ToolNames, completed) -> list[dict]:
                 _fail(path + '.call_id', 'Unmatched or repeated function result', 'invalid_tool_call_id')
             pending.remove(cid)
             messages.append({'role': 'tool', 'tool_call_id': cid,
-                             'content': _text(item.get('output'), path + '.output')})
+                             'content': _content(item.get('output'), path + '.output')})
         elif kind == 'function_call':
             cid = _identifier(item.get('call_id'), path + '.call_id')
             if cid in seen or (pending and messages[-1]['role'] == 'tool'):
@@ -153,12 +159,12 @@ def _history(items, names: ToolNames, completed) -> list[dict]:
             if role not in ('system', 'developer', 'user', 'assistant'):
                 _fail(path + '.role', 'Unsupported message role')
             messages.append({'role': 'system' if role == 'developer' else role,
-                             'content': _text(item.get('content'), path + '.content')})
+                             'content': _content(item.get('content'), path + '.content')})
         else:
             _fail(path + '.type', 'Unsupported input item', 'unsupported_input')
     if pending:
         _fail('input', 'Missing function result', 'missing_tool_output')
-    if not any(m['role'] == 'user' and m['content'].strip() for m in messages):
+    if not any(m['role'] == 'user' for m in messages):
         _fail('input', 'A full history with a user message is required')
     return messages
 

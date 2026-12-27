@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import AliasChoices, BaseModel, Field, StrictBool, field_validator, model_validator
 
 from app.errors import OpenAIError
+from app.images import chat_parts
 
 
 def require_text_format(body: dict, *, responses: bool) -> None:
@@ -75,22 +76,19 @@ class Call(BaseModel):
 
 class Message(BaseModel):
     role: Literal["user", "assistant", "system", "developer", "tool"]
-    content: str | None = None
+    content: str | list[dict] | None = None
     tool_calls: list[Call] | None = None
     tool_call_id: str | None = None
 
     @field_validator("content", mode="before")
     @classmethod
     def text_parts(cls, content):
-        if isinstance(content, list):
-            if not all(isinstance(part, dict) and part.get("type") == "text"
-                       and isinstance(part.get("text"), str) for part in content):
-                raise ValueError("Only text content is supported")
-            return "\n".join(part["text"] for part in content)
-        return content
+        return chat_parts(content)
 
     @model_validator(mode="after")
     def check_role(self):
+        if isinstance(self.content, list) and self.role not in ("user", "tool"):
+            raise ValueError("Images require user input or a tool result")
         if self.tool_calls and self.role != "assistant":
             raise ValueError("Only assistants issue calls")
         if (self.role == "tool") != bool(self.tool_call_id):
@@ -129,6 +127,7 @@ class ChatCompletionRequest(BaseModel):
                     raise ValueError("Reused tool identifier")
                 used.add(call.id)
                 pending.add(call.id)
-        if pending or not any(m.role == "user" and m.content.strip() for m in self.messages):
+        if pending or not any(m.role == "user" and (isinstance(m.content, list) or m.content.strip())
+                              for m in self.messages):
             raise ValueError("Full history with a user message is required")
         return self

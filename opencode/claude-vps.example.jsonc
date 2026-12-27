@@ -14,7 +14,8 @@
           "name": "Claude Sonnet",
           "capabilities": {
             "input": [
-              "text"
+              "text",
+              "image"
             ],
             "output": [
               "text"
@@ -58,7 +59,8 @@
           "name": "Claude Opus",
           "capabilities": {
             "input": [
-              "text"
+              "text",
+              "image"
             ],
             "output": [
               "text"
@@ -102,7 +104,8 @@
           "name": "Claude Haiku",
           "capabilities": {
             "input": [
-              "text"
+              "text",
+              "image"
             ],
             "output": [
               "text"

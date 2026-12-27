@@ -1,4 +1,5 @@
 """Build the API with an explicit, per-process credential and policy."""
+import asyncio
 import hmac
 
 from fastapi import FastAPI, Request
@@ -30,6 +31,7 @@ def create_app(settings: Settings):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.settings = settings
     app.state.codex_calls = CallLedger()
+    app.state.image_limiter = asyncio.Semaphore(1)
     app.add_middleware(BearerGate, secret=settings.api_key)
 
     @app.exception_handler(OpenAIError)

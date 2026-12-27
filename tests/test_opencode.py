@@ -49,6 +49,9 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(provider["env"], ["CLAUDE_VPS_API_KEY"])
         self.assertEqual(set(provider["models"]), {"sonnet", "opus", "haiku"})
         for model in provider["models"].values():
+            self.assertEqual(model["capabilities"]["input"], ["text", "image"])
+            self.assertEqual(model["capabilities"]["output"], ["text"])
+            self.assertTrue(model["capabilities"]["tools"])
             self.assertEqual(model["variants"], [
                 {"id": value, "body": {"reasoning_effort": value}}
                 for value in ("low", "medium", "high", "xhigh", "max")

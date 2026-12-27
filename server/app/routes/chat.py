@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
 
-from app import cli
+from app import cli, images
 from app.config import LEVELS
 from app.errors import HEADERS, OpenAIError
 from app.openai_models import ChatCompletionRequest, require_text_format
@@ -268,4 +268,6 @@ async def chat(request: Request):
     body = await read_body(request)
     if body is None:
         return Disconnected(status_code=499)
-    return await chat_completions(parse(body, request.app.state.settings), request, body=body)
+    req = parse(body, request.app.state.settings)
+    await images.validate_images(req, request.app.state.image_limiter)
+    return await chat_completions(req, request, body=body)
