@@ -70,6 +70,7 @@ profile/
 runtime/
 user-data/
 work/
+documents-*/
 backup*/
 logs/
 limits.off

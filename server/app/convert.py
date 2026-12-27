@@ -1,6 +1,7 @@
 """Document decoder. Run in a short-lived interpreter, without gateway credentials."""
 import base64
 import io
+import itertools
 import json
 import math
 import posixpath
@@ -20,6 +21,16 @@ MAIN = {
     "docx": ("word/document.xml", "wordprocessingml.document"),
     "xlsx": ("xl/workbook.xml", "spreadsheetml.sheet"),
     "pptx": ("ppt/presentation.xml", "presentationml.presentation"),
+}
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+MC_SUPPORTED = {
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
 }
 TYPES = {
     ".png": "image/png", ".webp": "image/webp",
@@ -64,10 +75,13 @@ class Output:
         self.lines = []
         self.images = []
 
-    def add(self, text):
+    def add(self, text, *, position=None):
         self.chars += len(text) + bool(self.lines)
         bound(self.chars <= MAX_TEXT)
-        self.lines.append(text)
+        if position is None:
+            self.lines.append(text)
+        else:
+            self.lines.insert(position, text)
 
     def image(self, label, mime, raw):
         self.pictures += 1
@@ -88,7 +102,11 @@ def pdf(raw, out):
 
     require(raw.startswith(b"%PDF-") and raw.rstrip().endswith(b"%%EOF"))
     with pdfium.PdfDocument(raw) as document:
-        require(pdfium.raw.FPDF_GetSecurityHandlerRevision(document) == -1 and len(document))
+        require(pdfium.raw.FPDF_GetSecurityHandlerRevision(document) == -1)
+        if document.get_formtype() == pdfium.raw.FORMTYPE_ACRO_FORM:
+            # Initialize before opening pages so PDFium draws stored widget appearances.
+            document.init_forms()
+        require(len(document))
         out.pages += len(document)
         bound(out.pages <= MAX_PAGES)
         for i in range(len(document)):
@@ -140,9 +158,54 @@ def xstring(value):
         # A single pass is important: _x005F_x1234_ represents the literal _x1234_.
         text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), value)
         text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
-    # Keep control codes that cannot be displayed out of the local text file.
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]",
-                  lambda m: f"\\u{ord(m[0]):04x}", text)
+    return text
+
+
+def excel_field(value):
+    """Keep sheet names and cell values on one line, including embedded TSV."""
+    # Also quote a leading double quote to distinguish a literal JSON string
+    # from our own encoding of a multiline value.
+    if value.startswith('"') or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value):
+        quoted = json.dumps(value, ensure_ascii=False)
+        return re.sub(r"[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", quoted)
+    return value
+
+
+def column_name(number):
+    letters = ""
+    while number:
+        number, index = divmod(number - 1, 26)
+        letters = chr(65 + index) + letters
+    return letters
+
+
+def worksheet_rows(data):
+    # Both row/@r and c/@r are optional. A gap after a written coordinate
+    # resumes at its successor, not at the ordinal of the next XML element.
+    row_index = 0
+    for row in elements(data, "row"):
+        row_index = int(row.get("r", row_index + 1))
+        require(1 <= row_index <= 1_048_576)
+        column = 0
+        cells = []
+        for cell in row:
+            if local(cell.tag) != "c":
+                continue
+            ref = cell.get("r")
+            if ref is None:
+                column += 1
+            else:
+                matched = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", ref.upper())
+                require(matched is not None)
+                if not cells and row.get("r") is None:
+                    row_index = int(matched[2])
+                require(int(matched[2]) == row_index <= 1_048_576)
+                column = 0
+                for letter in matched[1]:
+                    column = 26 * column + ord(letter) - 64
+            require(1 <= column <= 16_384)
+            cells.append((cell, f"{column_name(column)}{row_index}"))
+        yield cells
 
 
 def rich(node):
@@ -178,10 +241,34 @@ class Office:
         return raw
 
     def xml(self, name):
-        node = ElementTree.fromstring(self.read(name, MAX_XML), forbid_dtd=True)
-        self.nodes += sum(1 for _ in node.iter())
-        bound(self.nodes <= 160_000)
-        return node
+        # Equivalent drawings in mc:Choice and mc:Fallback may contain the same
+        # text and pictures. Resolve prefixes in scope at each Choice, then
+        # unwrap a single branch before any text, cell or image traversal.
+        stream = io.BytesIO(self.read(name, MAX_XML))
+        events = ("start-ns", "end-ns", "start", "end")
+        tree = ElementTree.iterparse(stream, events=events, forbid_dtd=True)
+        scopes, prefixes, supported, replacements = [], {}, set(), {}
+        for event, node in tree:
+            if event == "start-ns":
+                prefix, uri = node
+                scopes.append(prefix)
+                prefixes.setdefault(prefix, []).append(uri)
+            elif event == "end-ns":
+                prefixes[scopes.pop()].pop()
+            elif event == "start":
+                self.nodes += 1
+                bound(self.nodes <= 160_000)
+                if node.tag == MC + "Choice":
+                    required = node.get("Requires", "").split()
+                    if required and all(prefixes.get(p) and prefixes[p][-1] in MC_SUPPORTED for p in required):
+                        supported.add(node)
+            else:
+                if replacements and any(child in replacements for child in node):
+                    node[:] = [item for child in node for item in replacements.pop(child, (child,))]
+                if node.tag == MC + "AlternateContent":
+                    branch = next((child for child in node if child in supported), node.find(MC + "Fallback"))
+                    replacements[node] = branch if branch is not None else ()
+        return tree.root
 
     def links(self, name):
         if name in self.relations:
@@ -191,15 +278,20 @@ class Office:
         links = {}
         if path in self.names:
             for r in elements(self.xml(path), "Relationship"):
-                if r.get("TargetMode", "Internal") != "Internal":
-                    continue
-                target = r.attrib["Target"]
-                require(not target.startswith("//") and ":" not in target and "\\" not in target)
                 key = r.attrib["Id"]
                 require(key not in links)
+                kind = r.attrib["Type"].rsplit("/", 1)[-1]
+                if r.get("TargetMode") == "External":
+                    # Preserve the ID, never the URL. A linked picture can be
+                    # omitted without treating a missing relationship as valid.
+                    links[key] = (None, "image" if kind == "image" else "external")
+                    continue
+                require(r.get("TargetMode", "Internal") == "Internal")
+                target = r.attrib["Target"]
+                require(not target.startswith("//") and ":" not in target and "\\" not in target)
                 absolute = posixpath.normpath(posixpath.join(folder, target))
                 require(absolute != ".." and not absolute.startswith("../"))
-                links[key] = (absolute.lstrip("/"), local(r.attrib["Type"].rsplit("/", 1)[-1]))
+                links[key] = (absolute.lstrip("/"), kind)
         self.relations[name] = links
         return links
 
@@ -212,11 +304,14 @@ class Office:
         for node in root.iter():
             if local(node.tag) not in ("blip", "imagedata"):
                 continue
-            key = attribute(node, "embed") or attribute(node, "id")
+            key = attribute(node, "embed") or attribute(node, "id") or attribute(node, "link")
             if key is None:
                 continue
             path, kind = self.links(name)[key]
             require(kind == "image")
+            if path is None:
+                self.out.add("[External picture omitted]")
+                continue
             if path in self.seen:
                 continue
             self.seen.add(path)
@@ -233,7 +328,7 @@ class Office:
 
     def paragraphs(self, name, node):
         # Runs, paragraphs and cells in XML order, including nested tables.
-        def visit(el, depth):
+        def visit(el, depth, cells=None, boxes=None):
             bound(depth < 96)
             tag = local(el.tag)
             # Word and PowerPoint also use tab elements in paragraph properties.
@@ -248,18 +343,30 @@ class Office:
                 yield "\u2011"
             elif tag == "softHyphen":
                 yield "\u00ad"
-            have_cell = False
+            # Controls such as w:sdt can wrap individual cells. Share the
+            # counter through wrappers, but not across rows or nested tables.
+            if tag == "tr" or cells is None:
+                cells = itertools.count()
+            # A floating text box is anchored between runs, not part of
+            # their text. Finish the host paragraph before reading its boxes.
+            if tag == "p":
+                boxes = []
             for child in el:
-                if local(child.tag) == "tc":
-                    if have_cell:
+                child_tag = local(child.tag)
+                if child_tag in ("txbxContent", "txBody") and boxes is not None:
+                    boxes.append((child, depth + 1))
+                elif child_tag == "tc":
+                    if next(cells):
                         yield "\t"
-                    have_cell = True
                     cell = "".join(visit(child, depth + 1))
                     yield cell.removesuffix("\n")
                 else:
-                    yield from visit(child, depth + 1)
+                    yield from visit(child, depth + 1, cells, boxes)
             if tag in ("p", "tr"):
                 yield "\n"
+            if tag == "p":
+                for box, level in boxes:
+                    yield from visit(box, level)
         text = "".join(visit(node, 0)).strip("\n")
         if text.strip():
             self.out.add(text)
@@ -294,8 +401,16 @@ class Office:
             self.paragraphs(path, data)
             for notes, kind in self.links(path).values():
                 if kind == "notesSlide":
-                    self.out.add("Notes")
-                    self.paragraphs(notes, self.xml(notes))
+                    root_notes = self.xml(notes)
+                    # Printed notes pages include boilerplate outside the speaker's notes.
+                    for shape in elements(root_notes, "sp"):
+                        if any(ph.get("type") in ("sldNum", "dt", "ftr", "hdr", "sldImg")
+                               for ph in elements(shape, "ph")):
+                            shape.clear()
+                    start = len(self.out.lines)
+                    self.paragraphs(notes, root_notes)
+                    if len(self.out.lines) > start:
+                        self.out.add("Notes", position=start)
 
     def xlsx(self, name, root):
         require(local(root.tag) == "workbook")
@@ -308,18 +423,16 @@ class Office:
             if local(sheet.tag) != "sheet":
                 continue
             path, kind = self.links(name)[attribute(sheet, "id")]
-            self.out.add("Sheet " + xstring(sheet.attrib["name"]) + " (" + sheet.get("state", "visible") + ")")
+            label = excel_field(xstring(sheet.attrib["name"]))
+            self.out.add("Sheet " + label + " (" + sheet.get("state", "visible") + ")")
             if kind == "chartsheet":
                 self.out.add("[Chart sheet omitted]")
                 continue
             require(kind == "worksheet")
             data = self.xml(path)
             require(local(data.tag) == "worksheet")
-            for row_i, row in enumerate(elements(data, "row"), 1):
-                for col_i, cell in enumerate(row, 1):
-                    if local(cell.tag) != "c":
-                        continue
-                    address = cell.get("r") or f"R{row.get('r', row_i)}C{col_i}"
+            for row in worksheet_rows(data):
+                for cell, address in row:
                     fields = {local(el.tag): el for el in cell}
                     value = fields["v"].text or "" if "v" in fields else ""
                     kind = cell.get("t")
@@ -338,7 +451,7 @@ class Office:
                         expr = formula.text or f"[{formula.get('t', 'formula')} {formula.get('si', '')}]"
                         value = "=" + expr + (" [cached " + value + "]" if value else "")
                     if value:
-                        self.out.add(address + "\t" + value)
+                        self.out.add(address + "\t" + excel_field(value))
             for drawing in elements(data, "drawing"):
                 part = self.target(path, drawing, "drawing")
                 self.media(part, self.xml(part))

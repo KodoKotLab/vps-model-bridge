@@ -210,27 +210,138 @@ def test_local(tmp_path):
     assert len(list(tmp_path.glob("documents-*"))) == 2
 
 
-def text_pdf(size=b"220 70"):
+def pdf_bytes(objects):
     buf = io.BytesIO()
     buf.write(b"%PDF-1.4\n")
     offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(buf.tell())
+        buf.write(b"%d 0 obj\n%s\nendobj\n" % (index, obj))
+    xref = buf.tell()
+    count = len(objects) + 1
+    buf.write(b"xref\n0 %d\n0000000000 65535 f \n" % count)
+    for offset in offsets:
+        buf.write(b"%010d 00000 n \n" % offset)
+    buf.write(b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (count, xref))
+    return buf.getvalue()
+
+
+def text_pdf(size=b"220 70"):
     content = b"BT /F1 14 Tf 10 30 Td (Document number 123) Tj ET"
-    for index, obj in enumerate([
+    return pdf_bytes([
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + size + b"] /Contents 4 0 R "
         b"/Resources << /Font << /F1 5 0 R >> >> >>",
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ], 1):
-        offsets.append(buf.tell())
-        buf.write(b"%d 0 obj\n%s\nendobj\n" % (index, obj))
-    xref = buf.tell()
-    buf.write(b"xref\n0 6\n0000000000 65535 f \n")
-    for offset in offsets:
-        buf.write(b"%010d 00000 n \n" % offset)
-    buf.write(b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
-    return buf.getvalue()
+    ])
+
+
+def test_pdf_filled_form():
+    # The only ink on this page is the saved appearance of the text field.
+    appearance = b"BT /F1 16 Tf 4 8 Td (Total 104.23) Tj ET"
+    raw = pdf_bytes([
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 70] /Annots [5 0 R] /Resources << >> >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Annot /Subtype /Widget /F 4 /FT /Tx /Rect [10 10 210 40] /T (Total) "
+        b"/V (Total 104.23) /P 3 0 R /AP << /N 6 0 R >> >>",
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 200 30] /Resources << /Font << /F1 4 0 R >> >> "
+        b"/Length %d >>\nstream\n%s\nendstream" % (len(appearance), appearance),
+    ])
+    part = documents.file_part({"filename": "form.pdf", "file_data": base64.b64encode(raw).decode()})
+    (_, image), = documents.expand([part])
+    with Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))) as page:
+        assert page.convert("L").getextrema()[0] < 64
+
+
+def test_office_alternative_content():
+    doc = package("docx", '''
+        <document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                  xmlns:shape="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                  xmlns:other="urn:unsupported">
+          <mc:AlternateContent>
+            <mc:Choice Requires="shape other"><p><t>Wrong</t></p></mc:Choice>
+            <mc:Choice Requires="shape">
+              <p><t>Позиция 1 — 1200 руб.</t></p><blip embed="photo"/>
+              <mc:AlternateContent>
+                <mc:Choice xmlns:shape="urn:unsupported" Requires="shape"><t>Wrong</t></mc:Choice>
+                <mc:Fallback><p><t>Резерв</t></p></mc:Fallback>
+              </mc:AlternateContent>
+            </mc:Choice>
+            <mc:Choice Requires="shape"><t>Wrong</t></mc:Choice>
+            <mc:Fallback><p><t>Позиция 1 — 1200 руб.</t></p><imagedata id="unused"/></mc:Fallback>
+          </mc:AlternateContent>
+          <mc:AlternateContent>
+            <mc:Choice Requires="shape"><p><t>Конец</t></p></mc:Choice>
+            <mc:Fallback><p><t>Wrong</t></p></mc:Fallback>
+          </mc:AlternateContent>
+        </document>''', {
+        "word/_rels/document.xml.rels": '<Relationships>'
+        '<Relationship Id="photo" Target="media/a.png" Type="image"/></Relationships>',
+        "word/media/a.png": base64.b64decode(picture().split(",")[1])})
+    part = documents.file_part({"filename": "shape.docx", "file_data": base64.b64encode(doc).decode()})
+    (text, image), = documents.expand([part])
+    assert text["text"].startswith("Позиция 1 — 1200 руб.\nРезерв\nКонец")
+    assert text["text"].count("1200") == 1 and "Wrong" not in text["text"]
+    assert image["source"]["media_type"] == "image/png"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ('<sp><ph type="body"/><p/></sp>', "Slide 1\nТовар"),
+    ('<sp><ph type="body"/><p><t>Согласовать 1200</t></p></sp><sp><p><t>Заказ 1</t></p></sp>',
+     "Slide 1\nТовар\nNotes\nСогласовать 1200\nЗаказ 1"),
+])
+def test_notes_ignore_placeholders(body, expected):
+    placeholders = "".join(
+        f'<sp><nvSpPr><nvPr><ph type="{kind}"/></nvPr></nvSpPr><p><fld><t>1</t></fld></p></sp>'
+        for kind in ("sldNum", "dt", "ftr", "hdr", "sldImg"))
+    slides = package("pptx", '<presentation xmlns:r="links"><sldIdLst><sldId id="3" r:id="main"/>'
+                     '</sldIdLst></presentation>', {
+        "ppt/_rels/presentation.xml.rels": '<Relationships>'
+        '<Relationship Id="main" Target="slides/1.xml" Type="slide"/></Relationships>',
+        "ppt/slides/1.xml": "<sld><p><t>Товар</t></p></sld>",
+        "ppt/slides/_rels/1.xml.rels": '<Relationships><Relationship Id="notes" Type="notesSlide"'
+        ' Target="../notes/1.xml"/></Relationships>',
+        "ppt/notes/1.xml": f'<notes>{body}{placeholders}</notes>'})
+    part = documents.file_part({"filename": "slides.pptx", "file_data": base64.b64encode(slides).decode()})
+    (text,), = documents.expand([part])
+    assert text["text"] == expected
+
+
+def test_word_text_boxes_stay_separate():
+    doc = package("docx", '''
+        <document><p><r><t>Сумма 12</t></r>
+          <r><drawing><anchor><txbx><txbxContent>
+            <p><r><t>34</t></r></p>
+          </txbxContent></txbx></anchor></drawing></r>
+          <r><t> руб.</t></r>
+          <r><pict><textbox><txbxContent>
+            <p><r><t>Заказ</t></r></p><p><r><t>56</t></r></p>
+          </txbxContent></textbox></pict></r>
+        </p><p><r><t>Конец</t></r></p></document>''')
+    part = documents.file_part({"filename": "box.docx", "file_data": base64.b64encode(doc).decode()})
+    (text,), = documents.expand([part])
+    assert text["text"] == "Сумма 12 руб.\n34\nЗаказ\n56\nКонец"
+
+
+def test_word_wrapped_table_cells():
+    def cell(text):
+        return f"<tc><p><t>{text}</t></p></tc>"
+
+    def wrap(value):
+        return "<sdt><sdtContent>" + value + "</sdtContent></sdt>"
+
+    nested = "<tc><tbl><tr>" + wrap(cell("X")) + cell("Y") + "</tr></tbl></tc>"
+    table = ("<document><tbl><tr>" + cell("Количество") + wrap(cell("Цена")) + "</tr><tr>"
+             + wrap(cell("2")) + wrap(cell("500")) + "</tr><tr>"
+             + wrap(nested) + cell("Z") + "</tr></tbl></document>")
+    doc = package("docx", table)
+    part = documents.file_part({"filename": "table.docx", "file_data": base64.b64encode(doc).decode()})
+    (text,), = documents.expand([part])
+    assert text["text"] == "Количество\tЦена\n2\t500\nX\tY\tZ"
 
 
 def test_pdf_layer(gateway):
@@ -242,6 +353,38 @@ def test_pdf_layer(gateway):
     text, image = sent[0]
     assert "Document number 123" in text["text"] and "document.pdf" in text["text"]
     assert image["source"]["media_type"] == "image/jpeg"
+
+
+def test_implicit_excel_addresses():
+    sheet = package("xlsx", '<workbook><sheets><sheet name="Test" id="1"/></sheets></workbook>', {
+        "xl/_rels/workbook.xml.rels": '<Relationships>'
+        '<Relationship Id="1" Target="sheet.xml" Type="worksheet"/></Relationships>',
+        "xl/sheet.xml": '<worksheet><sheetData>'
+        '<row r="2"><c r="B2"><v>11</v></c><c><v>22</v></c></row>'
+        '<row><c><v>33</v></c></row>'
+        '<row r="6"><c r="Z6"/><c><v>44</v></c><c/><c><v>55</v></c></row>'
+        '<row><c r="C9"><v>66</v></c><c><v>77</v></c></row>'
+        '<row/><row><c><v>88</v></c></row></sheetData></worksheet>'})
+    part = documents.file_part({"filename": "test.xlsx", "file_data": base64.b64encode(sheet).decode()})
+    (text,), = documents.expand([part])
+    assert text["text"].splitlines()[1:] == [
+        "B2\t11", "C2\t22", "A3\t33", "AA6\t44", "AC6\t55", "C9\t66", "D9\t77", "A11\t88"]
+
+
+@pytest.mark.parametrize("drawing", ['<imagedata id="linked"/>', '<blip link="linked"/>'])
+def test_external_picture_omitted(gateway, drawing):
+    client, sent = gateway
+    content = f"<document><p><t>Итого 25</t></p>{drawing}</document>"
+    linked = package("docx", content, {
+        "word/_rels/document.xml.rels": '<Relationships><Relationship Id="linked" Type="image" '
+        'TargetMode="External" Target="https://example.invalid/linked.png"/></Relationships>'})
+    body = request(CHAT, [file(CHAT, "docx", linked), file(CHAT, "txt", b"second")])
+    assert client.post(CHAT, json=body).status_code == 200
+    word, note = json.loads(sent[0])["content"]
+    assert word["text"] == "Итого 25\n[External picture omitted]"
+    assert note["text"] == "second"
+    missing = package("docx", content)
+    assert client.post(CHAT, json=request(CHAT, [file(CHAT, "docx", missing)])).status_code == 400
 
 
 def test_spreadsheet_strings(gateway):
@@ -259,8 +402,27 @@ def test_spreadsheet_strings(gateway):
         '<c r="F1" t="inlineStr"><is><t>A&#127;B&#133;C&#159;D</t></is></c></row></worksheet>'})
     assert api.post(CHAT, json=request(CHAT, [file(CHAT, "xlsx", book)])).status_code == 200
     assert json.loads(sent[0])["content"][0]["text"].split("\n", 1)[1] == (
-        "A1\tИмя\r\nФамилия\nB1\tABC_x1234_\nC1\t_x000A_\nD1\t🐱\nE1\t\\u0000"
-        "\nF1\tA\\u007fB\\u0085C\\u009fD")
+        'A1\t"Имя\\r\\nФамилия"\nB1\tABC_x1234_\nC1\t_x000A_\nD1\t🐱\nE1\t"\\u0000"'
+        '\nF1\t"A\\u007fB\\u0085C\\u009fD"')
+
+def test_excel_literal_rows_are_not_coordinates():
+    def extract(rows):
+        raw = package("xlsx", '<workbook><sheets><sheet name="Test" id="1"/></sheets></workbook>', {
+            "xl/_rels/workbook.xml.rels": '<Relationships>'
+            '<Relationship Id="1" Target="sheet.xml" Type="worksheet"/></Relationships>',
+            "xl/sheet.xml": f"<worksheet><sheetData>{rows}</sheetData></worksheet>"})
+        part = documents.file_part({"filename": "test.xlsx", "file_data": base64.b64encode(raw).decode()})
+        (text,), = documents.expand([part])
+        return text["text"].splitlines()[1:]
+
+    first = '<row><c r="A1" t="inlineStr"><is><t>{}</t></is></c></row>'
+    value = "Архив\nB2\t4000"
+    embedded = extract(first.format(value))
+    real = extract(first.format("Архив") + '<row><c r="B2"><v>4000</v></c></row>')
+    assert real == ["A1\tАрхив", "B2\t4000"]
+    assert embedded == ["A1\t" + json.dumps(value, ensure_ascii=False)]
+    assert embedded != extract(first.format(json.dumps(value, ensure_ascii=False)))
+    assert embedded != extract(first.format(r"Архив\nB2\t4000"))
 
 
 def test_pdf_rounding(gateway):
