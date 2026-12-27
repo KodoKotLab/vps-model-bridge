@@ -1,6 +1,7 @@
 """Inline images only. Keep binary data out of prompts, paths and diagnostics."""
 import base64
 import io
+import re
 import warnings
 
 import anyio
@@ -60,6 +61,48 @@ def chat_parts(parts):
     return values
 
 
+# Find the next marker inside entropy-coded data. Stuffed FF bytes and restart
+# markers are part of the scan, not the beginning of a new segment.
+_NEXT_SEGMENT = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
+
+
+def _check_jpeg(raw):
+    """Pillow can synthesize a grey frame for SOS immediately followed by EOI."""
+    if not raw.startswith(b"\xff\xd8"):
+        raise invalid()
+    offset = 2
+    scans = 0
+    while offset < len(raw) and raw[offset] == 0xFF:
+        while offset < len(raw) and raw[offset] == 0xFF:
+            offset += 1
+        if offset == len(raw):
+            break
+        marker = raw[offset]
+        offset += 1
+        if marker == 0xD9:  # end of image
+            if scans and offset == len(raw):
+                return
+            break
+        if marker == 0x01:  # TEM is the only standalone marker expected here
+            continue
+        if marker == 0 or 0xD0 <= marker <= 0xD8:
+            break
+        # Skip length-delimited metadata without interpreting any embedded tags.
+        size = int.from_bytes(raw[offset:offset + 2], "big")
+        if size < 2 or offset + size >= len(raw):
+            break
+        offset += size
+        if marker == 0xDA:  # start of scan, possibly one of several in a progressive JPEG
+            if raw[offset] == 0xFF and raw[offset:offset + 2] != b"\xff\x00":
+                break
+            match = _NEXT_SEGMENT.search(raw, offset)
+            if match is None:
+                break
+            scans += 1
+            offset = match.start()
+    raise invalid()
+
+
 def _check(source, remaining):
     data = source["data"]
     try:
@@ -73,8 +116,8 @@ def _check(source, remaining):
     fmt = FORMATS[source["media_type"]]
     if fmt == "PNG" and not raw.endswith(b"\0\0\0\0IEND\xaeB\x60\x82"):
         raise invalid()
-    if fmt == "JPEG" and not raw.endswith(b"\xff\xd9"):
-        raise invalid()
+    if fmt == "JPEG":
+        _check_jpeg(raw)
     if fmt == "WEBP" and int.from_bytes(raw[4:8], "little") + 8 != len(raw):
         raise invalid()
     # Restrict decoder selection before opening, then verify the container and

@@ -167,3 +167,31 @@ def test_no_animations(gateway, fmt):
         first.save(out, format=fmt, save_all=True, append_images=[other], duration=100)
     assert api.post(CHAT, json=body(CHAT, encode(fmt.lower(), out.getvalue()))).status_code == 400
     assert not sent
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+@pytest.mark.parametrize("stream", [False, True])
+def test_jpeg_without_scan_data(gateway, progressive, path, stream):
+    api, sent = gateway
+    buf = io.BytesIO()
+    with Image.new("RGB", (100, 100), "red") as im:
+        im.save(buf, "JPEG", progressive=progressive)
+    raw = buf.getvalue()
+    sos = raw.index(b"\xff\xda")
+    scan = sos + 2 + int.from_bytes(raw[sos + 2:sos + 4], "big")
+    # Include marker-like bytes in a comment so searching for the first SOS is insufficient.
+    comment = b"\xff\xfe\x00\x08\xff\xda\x00\x02xy"
+    valid = raw[:2] + comment + raw[2:]
+    broken = raw[:2] + comment + raw[2:scan] + b"\xff\xd9"
+    cases = [raw[:scan] + b"\xff\xd9", broken]
+    if progressive:
+        last = raw.rindex(b"\xff\xda")
+        end = last + 2 + int.from_bytes(raw[last + 2:last + 4], "big")
+        cases.append(raw[:end] + b"\xff\xd9")
+    for data in cases:
+        r = api.post(path, json=body(path, encode("jpeg", data), stream=stream))
+        assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_image"
+    assert not sent
+    assert api.post(path, json=body(path, encode("jpeg", valid), stream=stream)).status_code == 200
+    assert len(sent) == 1
