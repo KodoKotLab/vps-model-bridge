@@ -10,6 +10,7 @@ from itertools import count
 from uuid import uuid4
 
 from app.call_store import StoreError
+from app.ledger import RecoveryRepeat, UNAVAILABLE
 from app.openai_models import serialize_arguments
 
 Source = AsyncIterable[str | bytes]
@@ -27,7 +28,9 @@ _MESSAGES = {
     'invalid_tool_call': 'Invalid upstream function call.',
     'upstream_disconnected': 'Upstream stream ended prematurely.',
     'server_error': 'Invalid or failed upstream response.',
-    'ledger_unavailable': 'Cannot persist tool history.',
+    'ledger_unavailable': UNAVAILABLE,
+    'recovery_repeat': ('Остановлен повтор действия из восстановленной истории. '
+                        'Проверьте его результат. Для намеренного повтора откройте новый чат.'),
 }
 
 
@@ -262,6 +265,9 @@ async def events(source: Source, model: str, names: Names, *, issued=(),
         if before_done is not None and before_done(final['output']) is False:
             yield failed('invalid_tool_call')
             return
+    except RecoveryRepeat:
+        yield failed('recovery_repeat')
+        return
     except StoreError:
         yield failed('ledger_unavailable')
         return

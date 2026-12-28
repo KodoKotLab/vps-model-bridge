@@ -15,6 +15,20 @@ def levels(name):
     return os.environ.get(f"CCI_CODEX_{name}_EFFORTS", default)
 
 
+def flag(name, default):
+    value = os.environ.get(name, default)
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def retention():
+    value = os.environ.get("CCI_ARCHIVE_DAYS", "365")
+    if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+        raise ValueError("CCI_ARCHIVE_DAYS must be between 1 and 3650")
+    return int(value)
+
+
 def chat_models():
     raw = os.environ.get("CCI_CHAT_MODELS", "sonnet,opus,haiku")
     models = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
@@ -34,8 +48,13 @@ class Settings:
     codex_haiku_efforts: str = field(default_factory=lambda: levels("HAIKU"))
     codex_fable_efforts: str = field(default_factory=lambda: levels("FABLE"))
     chat_models: tuple[str, ...] = field(default_factory=chat_models)
+    archive_days: int = field(default_factory=retention)
+    recover_history: bool = field(default_factory=lambda: flag("CCI_RECOVER_HISTORY", "1"))
+    require_journal: bool = field(default_factory=lambda: flag("CCI_REQUIRE_JOURNAL", "0"))
 
     def verify(self):
+        if type(self.archive_days) is not int or not 1 <= self.archive_days <= 3650:
+            raise ValueError("CCI_ARCHIVE_DAYS must be between 1 and 3650")
         token = self.api_key
         if (not isinstance(token, str) or len(token) < MIN_KEY_LENGTH
                 or not token.isascii() or not token.isprintable() or " " in token):

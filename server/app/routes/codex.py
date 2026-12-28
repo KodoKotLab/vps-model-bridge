@@ -10,6 +10,7 @@ from app import images
 from app.codex_input import convert
 from app.codex_output import events
 from app.errors import HEADERS, OpenAIError
+from app.ledger import for_model
 from app.routes import chat, models
 
 router = APIRouter()
@@ -78,7 +79,7 @@ def parse(body, allowed, ledger):
     for key in ('stream','store'):
         if not isinstance(body.get(key,False), bool) or (key=='store' and body.get(key)):
             raise OpenAIError('Use boolean stream and store=false', param=key, code='invalid_request')
-    req, names = convert(body, completed=ledger.completed)
+    req, names = convert(body, completed=ledger.historical)
     req.effort = effort
     req.stream = True
     req.include_usage = True
@@ -153,7 +154,7 @@ async def responses(request: Request):
     except (ValueError, KeyError, TypeError, RecursionError, IndexError):
         raise OpenAIError('Malformed Responses input', code='invalid_request', param='input') from None
     try:
-        upstream = await chat.chat_completions(req, request)
+        upstream = await chat.chat_completions(for_model(req, transaction), request)
     except BaseException:
         ledger.release(transaction)
         raise
@@ -177,8 +178,10 @@ async def response_json(stream, ledger, transaction):
         async for event in stream:
             if event['type'] == 'response.failed':
                 code = event['response']['error']['code']
-                status = {'timeout':504, 'rate_limit_exceeded':429, 'ledger_unavailable':503}.get(code,502)
-                raise OpenAIError('Upstream failed', status_code=status, type='upstream_error', code=code)
+                status = {'timeout':504, 'rate_limit_exceeded':429, 'ledger_unavailable':503,
+                          'recovery_repeat':409}.get(code,502)
+                raise OpenAIError(event['response']['error']['message'], status_code=status,
+                                  type='upstream_error', code=code)
             if event['type'] in ('response.completed','response.incomplete'):
                 return TurnResponse(event['response'], ledger, transaction)
     raise OpenAIError('Missing terminal event', status_code=502, code='upstream_disconnected')

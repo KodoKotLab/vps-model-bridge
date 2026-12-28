@@ -30,7 +30,10 @@ def create_app(settings: Settings):
     settings.verify()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.settings = settings
-    app.state.codex_calls = CallLedger(path=settings.workdir / "calls.sqlite3")
+    app.state.codex_calls = CallLedger(
+        path=settings.workdir / "calls.sqlite3", archive_days=settings.archive_days,
+        recover=settings.recover_history, require_journal=settings.require_journal,
+    )
     app.state.image_limiter = asyncio.Semaphore(1)
     app.add_middleware(BearerGate, secret=settings.api_key)
 

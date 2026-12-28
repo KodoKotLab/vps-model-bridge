@@ -80,6 +80,8 @@ class Message(BaseModel):
     tool_calls: list[Call] | None = None
     tool_call_id: str | None = None
     _command_status: bool = False
+    # Transport metadata, deliberately outside persisted v1 transcript digests.
+    _history_final: bool = True
 
     def is_instruction(self):
         return self.role in ("system", "developer") and not self._command_status

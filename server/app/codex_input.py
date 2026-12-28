@@ -129,12 +129,13 @@ def _command_status(item: dict) -> bool:
     return is_status_text(value)
 
 
-def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None]:
+def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None, set[int]]:
     if isinstance(items, str):
         items = [{'role': 'user', 'content': items}]
     if not isinstance(items, list):
         _fail('input', 'A string or complete input history is required')
     messages = []
+    unfinished = set()
     seen, pending = set(), set()
     tail_result = None
     for i, item in enumerate(items):
@@ -147,7 +148,7 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
         if kind == 'function_call_output':
             cid = _identifier(item.get('call_id'), path + '.call_id')
             if cid not in pending:
-                _fail(path + '.call_id', 'Unmatched or repeated function result', 'invalid_tool_call_id')
+                _fail(path + '.call_id', 'Лишний или повторный результат. Проверьте порядок истории.', 'invalid_tool_call_id')
             pending.remove(cid)
             tail_result = cid
             messages.append({'role': 'tool', 'tool_call_id': cid,
@@ -155,7 +156,7 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
         elif kind == 'function_call':
             cid = _identifier(item.get('call_id'), path + '.call_id')
             if cid in seen or (pending and messages[-1]['role'] == 'tool'):
-                _fail(path + '.call_id', 'Duplicate or interleaved call', 'invalid_tool_call_id')
+                _fail(path + '.call_id', 'Вызов повторяется или смешан с другой группой.', 'invalid_tool_call_id')
             ns = item.get('namespace')
             if ns is not None:
                 ns = _identifier(ns, path + '.namespace')
@@ -164,7 +165,7 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
             # A completed call can outlive its tool definition. It still has to
             # match the ledger in full and never registers a callable tool.
             if names.get(alias) != (ns, name) and not completed(cid):
-                _fail(path + '.name', 'Function not declared for this request', 'unsupported_tool')
+                _fail(path + '.name', 'Верните прежний список инструментов для завершения вызова.', 'unsupported_tool')
             args = item.get('arguments')
             try:
                 if not isinstance(args, str) or not isinstance(json.loads(args, parse_constant=_invalid_constant), dict):
@@ -179,7 +180,7 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
             pending.add(cid)
         elif kind == 'message':
             if pending:
-                _fail(path, 'Missing function result', 'missing_tool_output')
+                _fail(path, 'Пропущен результат инструмента. Проверьте уже выполненные действия.', 'missing_tool_output')
             # Codex can append process status after the last result. Preserve
             # the notice in the transcript and its digest, just like any other
             # developer message. It does not start a new turn.
@@ -193,11 +194,14 @@ def _history(items, names: ToolNames, completed) -> tuple[list[dict], str | None
                              'content': _content(item.get('content'), path + '.content')})
         else:
             _fail(path + '.type', 'Unsupported input item', 'unsupported_input')
+        if (item.get('status') not in (None, 'completed')
+                or item.get('phase') not in (None, 'final_answer')):
+            unfinished.add(len(messages) - 1)
     if pending:
-        _fail('input', 'Missing function result', 'missing_tool_output')
+        _fail('input', 'Пропущен результат инструмента. Проверьте уже выполненные действия.', 'missing_tool_output')
     if not any(m['role'] == 'user' for m in messages):
         _fail('input', 'A full history with a user message is required')
-    return messages, tail_result
+    return messages, tail_result, unfinished
 
 
 def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionRequest, ToolNames]:
@@ -226,7 +230,7 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
     parallel = body.get('parallel_tool_calls', True)
     if not isinstance(parallel, bool) or (not parallel and tools and choice != 'none'):
         _fail('parallel_tool_calls', 'Serial-only tool calls are not supported', 'unsupported_parameter')
-    messages, tail_result = _history(body.get('input'), names, completed)
+    messages, tail_result, unfinished = _history(body.get('input'), names, completed)
     if body.get('instructions') is not None:
         if not isinstance(body['instructions'], str):
             _fail('instructions', 'Expected text')
@@ -246,6 +250,7 @@ def convert(body: dict, *, completed=lambda _: False) -> tuple[ChatCompletionReq
     req._has_instructions = body.get('instructions') is not None
     req._tail_result = tail_result
     # Only strictly parsed command notices retain the developer role above.
-    for msg in req.messages:
+    for i, msg in enumerate(req.messages):
         msg._command_status = msg.role == 'developer'
+        msg._history_final = i - int(req._has_instructions) not in unfinished
     return req, names
